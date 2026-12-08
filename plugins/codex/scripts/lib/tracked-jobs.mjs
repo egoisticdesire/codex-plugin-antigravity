@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 import fs from "node:fs";
 import process from "node:process";
 
@@ -57,9 +58,10 @@ export function createJobLogFile(workspaceRoot, jobId, title) {
   return logFile;
 }
 
+/** Создаёт запись о фоновом или синхронном задании с явным или окруженческим sessionId. */
 export function createJobRecord(base, options = {}) {
   const env = options.env ?? process.env;
-  const sessionId = env[options.sessionIdEnv ?? SESSION_ID_ENV];
+  const sessionId = options.sessionId ?? env[options.sessionIdEnv ?? SESSION_ID_ENV];
   return {
     ...base,
     createdAt: nowIso(),

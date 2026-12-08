@@ -1,0 +1,809 @@
+#!/usr/bin/env node
+// Modified from openai/codex-plugin-cc for Google Antigravity.
+
+import fs from "node:fs";
+import process from "node:process";
+
+import {
+  clearBrokerSession,
+  loadBrokerSession,
+  sendBrokerShutdown,
+  teardownBrokerSession
+} from "./lib/broker-lifecycle.mjs";
+import {
+  cancelJob,
+  getResult,
+  getResumeCandidate,
+  getStatus,
+  resolveCommandCwd,
+  runReview,
+  runSetup,
+  runTask
+} from "./lib/companion-service.mjs";
+import { terminateProcessTree } from "./lib/process.mjs";
+import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
+
+const PLUGIN_MANIFEST_URL = new URL("../plugin.json", import.meta.url);
+const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
+
+const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+const SERVER_NAME = "codex-companion";
+const PROGRESS_HEARTBEAT_INTERVAL_MS = 15_000;
+const JSONRPC_PARSE_ERROR = -32700;
+const JSONRPC_INVALID_REQUEST = -32600;
+const JSONRPC_METHOD_NOT_FOUND = -32601;
+const JSONRPC_INVALID_PARAMS = -32602;
+const JSONRPC_INTERNAL_ERROR = -32603;
+
+const REASONING_EFFORT_ENUM = ["none", "minimal", "low", "medium", "high", "xhigh"];
+const REVIEW_SCOPE_ENUM = ["auto", "working-tree", "branch"];
+
+const TOOL_DEFINITIONS = [
+  {
+    name: "codex_setup",
+    description:
+      "Check whether the local Codex CLI and authentication are ready, and optionally enable or disable the stop-time review gate.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Workspace or repository path to inspect and configure."
+        },
+        enableReviewGate: {
+          type: "boolean",
+          description: "Enable the stop-time Codex review gate for this workspace."
+        },
+        disableReviewGate: {
+          type: "boolean",
+          description: "Disable the stop-time Codex review gate for this workspace."
+        }
+      }
+    }
+  },
+  {
+    name: "codex_review",
+    description:
+      "Run a read-only native Codex code review against local working-tree changes or a base branch.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Absolute path to the Git repository to review."
+        },
+        base: {
+          type: "string",
+          description: "Base git ref for branch diff review (for example main)."
+        },
+        scope: {
+          type: "string",
+          enum: REVIEW_SCOPE_ENUM,
+          description: "Review target scope: auto, working-tree, or branch."
+        },
+        model: {
+          type: "string",
+          description: "Optional Codex model override."
+        },
+        background: {
+          type: "boolean",
+          description: "When true, queue the review in a detached worker and return its job ID."
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional caller session ID used to group jobs."
+        }
+      }
+    }
+  },
+  {
+    name: "codex_adversarial_review",
+    description:
+      "Run a steerable read-only adversarial Codex review that challenges design choices, tradeoffs, assumptions, and edge cases.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Absolute path to the Git repository to review."
+        },
+        base: {
+          type: "string",
+          description: "Base git ref for branch diff review (for example main)."
+        },
+        scope: {
+          type: "string",
+          enum: REVIEW_SCOPE_ENUM,
+          description: "Review target scope: auto, working-tree, or branch."
+        },
+        focus: {
+          type: "string",
+          description: "Optional challenge focus areas or design questions."
+        },
+        model: {
+          type: "string",
+          description: "Optional Codex model override."
+        },
+        background: {
+          type: "boolean",
+          description: "When true, queue the adversarial review in a detached worker and return its job ID."
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional caller session ID used to group jobs."
+        }
+      }
+    }
+  },
+  {
+    name: "codex_task",
+    description:
+      "Run a Codex task, consultation, diagnosis, audit, or implementation pass. Defaults to read-only unless write=true.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Absolute path to the workspace or repository root."
+        },
+        prompt: {
+          type: "string",
+          description: "Instructions for Codex."
+        },
+        write: {
+          type: "boolean",
+          default: false,
+          description: "Allow Codex to edit workspace files (workspace-write sandbox). Defaults to false (read-only)."
+        },
+        model: {
+          type: "string",
+          description: "Optional model override (for example gpt-5.4, gpt-5.4-mini, or spark)."
+        },
+        effort: {
+          type: "string",
+          enum: REASONING_EFFORT_ENUM,
+          description: "Optional reasoning effort level."
+        },
+        threadId: {
+          type: "string",
+          description: "Resume a specific Codex thread ID in the same conversation."
+        },
+        resumeLast: {
+          type: "boolean",
+          description: "Resume the latest persisted Codex task thread in this workspace/session."
+        },
+        fresh: {
+          type: "boolean",
+          description: "Force starting a fresh Codex thread."
+        },
+        background: {
+          type: "boolean",
+          description: "When true, queue the task in a detached worker and return its job ID."
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional caller session ID used to isolate resumable tasks."
+        }
+      }
+    }
+  },
+  {
+    name: "codex_resume_candidate",
+    description:
+      "Check whether there is a recent resumable Codex task thread in the current workspace or session.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Absolute path to the workspace or repository root."
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional caller session ID."
+        }
+      }
+    }
+  },
+  {
+    name: "codex_status",
+    description:
+      "Show active and recent Codex jobs for a workspace, or inspect/wait on a specific job ID.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Absolute path to the workspace or repository root."
+        },
+        jobId: {
+          type: "string",
+          description: "Optional job ID or unique prefix."
+        },
+        all: {
+          type: "boolean",
+          description: "Include older finished jobs beyond the default limit."
+        },
+        wait: {
+          type: "boolean",
+          description: "Wait for the specified jobId to complete before returning."
+        },
+        timeoutMs: {
+          type: "number",
+          description: "Maximum time in milliseconds to wait when wait=true."
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional caller session ID."
+        }
+      }
+    }
+  },
+  {
+    name: "codex_result",
+    description:
+      "Retrieve the stored final output and Codex session ID for a finished Codex job.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Absolute path to the workspace or repository root."
+        },
+        jobId: {
+          type: "string",
+          description: "Optional job ID or unique prefix. Defaults to the latest finished job."
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional caller session ID."
+        }
+      }
+    }
+  },
+  {
+    name: "codex_cancel",
+    description:
+      "Cancel an active background Codex job and interrupt its app-server turn if running.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Absolute path to the workspace or repository root."
+        },
+        jobId: {
+          type: "string",
+          description: "Optional active job ID or unique prefix."
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional caller session ID."
+        }
+      }
+    }
+  }
+];
+
+const TOOL_BY_NAME = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
+
+/** Отправляет JSON-RPC сообщение в stdout в формате NDJSON. */
+function writeJsonRpc(message) {
+  if (process.stdout.writableEnded) {
+    return;
+  }
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+/** Отправляет успешный JSON-RPC ответ. */
+function sendResult(id, result) {
+  writeJsonRpc({ jsonrpc: "2.0", id, result });
+}
+
+/** Отправляет JSON-RPC ошибку. */
+function sendError(id, code, message, data = undefined) {
+  const error = data === undefined ? { code, message } : { code, message, data };
+  writeJsonRpc({ jsonrpc: "2.0", id, error });
+}
+
+/** Записывает диагностическое сообщение в stderr, не затрагивая JSON-RPC канал stdout. */
+function logDiagnostic(message) {
+  process.stderr.write(`[codex-mcp] ${message}\n`);
+}
+
+/** Проверяет аргументы вызова инструмента по его JSON Schema перед выполнением. */
+function validateToolArguments(tool, rawArgs) {
+  const args = rawArgs === undefined ? {} : rawArgs;
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error(`Arguments for tool "${tool.name}" must be a JSON object.`);
+  }
+
+  const schema = tool.inputSchema;
+  const allowedProps = schema.properties ?? {};
+  if (schema.additionalProperties === false) {
+    for (const key of Object.keys(args)) {
+      if (!Object.prototype.hasOwnProperty.call(allowedProps, key)) {
+        throw new Error(`Unknown argument "${key}" for tool "${tool.name}".`);
+      }
+    }
+  }
+
+  for (const requiredKey of schema.required ?? []) {
+    const val = args[requiredKey];
+    if (val === undefined || val === null || (allowedProps[requiredKey]?.type === "string" && String(val).trim() === "")) {
+      throw new Error(`Missing required argument "${requiredKey}" for tool "${tool.name}".`);
+    }
+  }
+
+  for (const [key, propSchema] of Object.entries(allowedProps)) {
+    const value = args[key];
+    if (value === undefined) {
+      continue;
+    }
+    if (propSchema.type === "string" && typeof value !== "string") {
+      throw new Error(`Argument "${key}" for tool "${tool.name}" must be a string.`);
+    }
+    if (propSchema.type === "boolean" && typeof value !== "boolean") {
+      throw new Error(`Argument "${key}" for tool "${tool.name}" must be a boolean.`);
+    }
+    if (propSchema.type === "number" && (typeof value !== "number" || !Number.isFinite(value))) {
+      throw new Error(`Argument "${key}" for tool "${tool.name}" must be a finite number.`);
+    }
+    if (propSchema.enum && !propSchema.enum.includes(value)) {
+      throw new Error(
+        `Argument "${key}" for tool "${tool.name}" must be one of: ${propSchema.enum.join(", ")}.`
+      );
+    }
+  }
+
+  return args;
+}
+
+/** Добавляет компактную сводку треда и затронутых файлов к текстовому ответу `codex_task`. */
+function formatTaskToolText(result) {
+  const baseText = result.rendered.trimEnd();
+  if (!result.threadId) {
+    return result.rendered;
+  }
+
+  const footer = [`Codex session ID: ${result.threadId}`];
+  if (result.jobId) {
+    footer.push(`Job ID: ${result.jobId}`);
+  }
+  if (Array.isArray(result.touchedFiles) && result.touchedFiles.length > 0) {
+    footer.push(`Touched files: ${result.touchedFiles.join(", ")}`);
+  }
+
+  return `${baseText}\n\n---\n${footer.join("\n")}\n`;
+}
+
+/** Создаёт обработчик прогресса и периодический heartbeat для длительных вызовов MCP. */
+function createMcpProgressSession(progressToken) {
+  if (progressToken === undefined || progressToken === null) {
+    return {
+      onProgress: null,
+      stop: () => {}
+    };
+  }
+
+  let progressCount = 0;
+  let stopped = false;
+
+  function sendProgress(message) {
+    if (stopped || !message) {
+      return;
+    }
+    progressCount += 1;
+    writeJsonRpc({
+      jsonrpc: "2.0",
+      method: "notifications/progress",
+      params: {
+        progressToken,
+        progress: progressCount,
+        message
+      }
+    });
+  }
+
+  const timer = setInterval(() => {
+    sendProgress("Codex execution in progress...");
+  }, PROGRESS_HEARTBEAT_INTERVAL_MS);
+  timer.unref?.();
+
+  return {
+    onProgress(event) {
+      const message =
+        typeof event === "string" ? event.trim() : String(event?.message ?? "").trim();
+      if (message) {
+        sendProgress(message);
+      }
+    },
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+    }
+  };
+}
+
+/** Запускает основной обработчик MCP-сервера поверх stdin/stdout. */
+function startServer() {
+  const trackedWorkspaceCwds = new Set();
+  const activeCalls = new Set();
+  let stdinEnded = false;
+  let shuttingDown = false;
+  let lineBuffer = "";
+
+  function trackWorkspace(rawCwd) {
+    if (!rawCwd) {
+      return;
+    }
+    const resolved = resolveCommandCwd(rawCwd);
+    trackedWorkspaceCwds.add(resolved);
+    trackedWorkspaceCwds.add(resolveWorkspaceRoot(resolved));
+  }
+
+  /** Выполняет вызов конкретного MCP-инструмента и формирует текстовый результат. */
+  async function executeTool(toolName, args, progressToken) {
+    trackWorkspace(args.cwd);
+    const progressSession = createMcpProgressSession(progressToken);
+
+    try {
+      switch (toolName) {
+        case "codex_setup": {
+          const result = await runSetup({
+            cwd: args.cwd,
+            enableReviewGate: Boolean(args.enableReviewGate),
+            disableReviewGate: Boolean(args.disableReviewGate)
+          });
+          return {
+            content: [{ type: "text", text: result.rendered }],
+            isError: false
+          };
+        }
+
+        case "codex_review": {
+          const result = await runReview({
+            cwd: args.cwd,
+            base: args.base ?? null,
+            scope: args.scope ?? null,
+            model: args.model ?? null,
+            reviewName: "Review",
+            background: Boolean(args.background),
+            sessionId: args.sessionId ?? null,
+            onProgress: progressSession.onProgress,
+            logProgressToStderr: false
+          });
+          return {
+            content: [{ type: "text", text: result.rendered }],
+            isError: typeof result.exitStatus === "number" && result.exitStatus !== 0
+          };
+        }
+
+        case "codex_adversarial_review": {
+          const result = await runReview({
+            cwd: args.cwd,
+            base: args.base ?? null,
+            scope: args.scope ?? null,
+            model: args.model ?? null,
+            focusText: args.focus ?? "",
+            reviewName: "Adversarial Review",
+            background: Boolean(args.background),
+            sessionId: args.sessionId ?? null,
+            onProgress: progressSession.onProgress,
+            logProgressToStderr: false
+          });
+          return {
+            content: [{ type: "text", text: result.rendered }],
+            isError: typeof result.exitStatus === "number" && result.exitStatus !== 0
+          };
+        }
+
+        case "codex_task": {
+          const result = await runTask({
+            cwd: args.cwd,
+            prompt: args.prompt ?? "",
+            write: Boolean(args.write),
+            model: args.model ?? null,
+            effort: args.effort ?? null,
+            threadId: args.threadId ?? null,
+            resumeLast: Boolean(args.resumeLast),
+            fresh: Boolean(args.fresh),
+            background: Boolean(args.background),
+            sessionId: args.sessionId ?? null,
+            onProgress: progressSession.onProgress,
+            logProgressToStderr: false
+          });
+          const text = args.background ? result.rendered : formatTaskToolText(result);
+          return {
+            content: [{ type: "text", text }],
+            isError: typeof result.exitStatus === "number" && result.exitStatus !== 0
+          };
+        }
+
+        case "codex_resume_candidate": {
+          const result = getResumeCandidate({
+            cwd: args.cwd,
+            sessionId: args.sessionId ?? null
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: `${result.rendered}\n${JSON.stringify(result.payload, null, 2)}\n`
+              }
+            ],
+            isError: false
+          };
+        }
+
+        case "codex_status": {
+          const result = await getStatus({
+            cwd: args.cwd,
+            jobId: args.jobId ?? "",
+            all: Boolean(args.all),
+            wait: Boolean(args.wait),
+            timeoutMs: args.timeoutMs ?? null,
+            sessionId: args.sessionId ?? null
+          });
+          return {
+            content: [{ type: "text", text: result.rendered }],
+            isError: false
+          };
+        }
+
+        case "codex_result": {
+          const result = getResult({
+            cwd: args.cwd,
+            jobId: args.jobId ?? "",
+            sessionId: args.sessionId ?? null
+          });
+          return {
+            content: [{ type: "text", text: result.rendered }],
+            isError: false
+          };
+        }
+
+        case "codex_cancel": {
+          const result = await cancelJob({
+            cwd: args.cwd,
+            jobId: args.jobId ?? "",
+            sessionId: args.sessionId ?? null
+          });
+          return {
+            content: [{ type: "text", text: result.rendered }],
+            isError: false
+          };
+        }
+
+        default:
+          throw new Error(`Unknown tool: ${toolName}`);
+      }
+    } finally {
+      progressSession.stop();
+    }
+  }
+
+  /** Корректно останавливает все активные брокеры Codex для посещённых рабочих каталогов. */
+  async function shutdownBrokers() {
+    for (const cwd of trackedWorkspaceCwds) {
+      const session = loadBrokerSession(cwd);
+      if (!session) {
+        continue;
+      }
+      if (session.endpoint) {
+        await sendBrokerShutdown(session.endpoint).catch(() => {});
+      }
+      teardownBrokerSession({
+        endpoint: session.endpoint ?? null,
+        pidFile: session.pidFile ?? null,
+        logFile: session.logFile ?? null,
+        sessionDir: session.sessionDir ?? null,
+        pid: session.pid ?? null,
+        killProcess: terminateProcessTree
+      });
+      clearBrokerSession(cwd);
+    }
+  }
+
+  async function shutdownAndExit(code = 0) {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    await shutdownBrokers().catch((error) => {
+      logDiagnostic(`Failed to shut down broker cleanly: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    await new Promise((resolve) => {
+      if (process.stdout.writableEnded) {
+        resolve();
+        return;
+      }
+      process.stdout.write("", () => resolve());
+    });
+    process.exit(code);
+  }
+
+  async function waitAndShutdownIfStdinEnded() {
+    if (!stdinEnded || activeCalls.size > 0 || shuttingDown) {
+      return;
+    }
+    await shutdownAndExit(0);
+  }
+
+  /** Обрабатывает одиночный входящий JSON-RPC запрос или уведомление. */
+  async function handleMessage(message) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      sendError(null, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request.");
+      return;
+    }
+
+    const hasId = message.id !== undefined && message.id !== null;
+    const method = message.method;
+    if (typeof method !== "string") {
+      if (hasId) {
+        sendError(message.id, JSONRPC_INVALID_REQUEST, "Missing JSON-RPC method.");
+      }
+      return;
+    }
+
+    // Уведомления без id не требуют ответа.
+    if (!hasId) {
+      return;
+    }
+
+    switch (method) {
+      case "initialize": {
+        const requestedVersion =
+          typeof message.params?.protocolVersion === "string" && message.params.protocolVersion.trim()
+            ? message.params.protocolVersion.trim()
+            : DEFAULT_PROTOCOL_VERSION;
+        sendResult(message.id, {
+          protocolVersion: requestedVersion,
+          capabilities: {
+            tools: {}
+          },
+          serverInfo: {
+            name: SERVER_NAME,
+            version: PLUGIN_MANIFEST.version ?? "1.0.6"
+          }
+        });
+        return;
+      }
+
+      case "ping":
+        sendResult(message.id, {});
+        return;
+
+      case "tools/list":
+        sendResult(message.id, { tools: TOOL_DEFINITIONS });
+        return;
+
+      case "tools/call": {
+        const params = message.params;
+        if (!params || typeof params !== "object" || typeof params.name !== "string") {
+          sendError(message.id, JSONRPC_INVALID_PARAMS, "Missing tool name in tools/call.");
+          return;
+        }
+
+        const tool = TOOL_BY_NAME.get(params.name);
+        if (!tool) {
+          sendError(message.id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${params.name}`);
+          return;
+        }
+
+        let validatedArgs;
+        try {
+          validatedArgs = validateToolArguments(tool, params.arguments);
+        } catch (validationError) {
+          const text = validationError instanceof Error ? validationError.message : String(validationError);
+          sendResult(message.id, {
+            content: [{ type: "text", text }],
+            isError: true
+          });
+          return;
+        }
+
+        try {
+          const toolResult = await executeTool(tool.name, validatedArgs, params._meta?.progressToken);
+          sendResult(message.id, toolResult);
+        } catch (error) {
+          const text = error instanceof Error ? error.message : String(error);
+          sendResult(message.id, {
+            content: [{ type: "text", text }],
+            isError: true
+          });
+        }
+        return;
+      }
+
+      default:
+        sendError(message.id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
+    }
+  }
+
+  function dispatchLine(line) {
+    const trimmed = line.replace(/\r$/, "").trim();
+    if (!trimmed) {
+      return;
+    }
+
+    let message;
+    try {
+      message = JSON.parse(trimmed);
+    } catch (error) {
+      sendError(
+        null,
+        JSONRPC_PARSE_ERROR,
+        `Invalid JSON: ${error instanceof Error ? error.message : String(error)}`
+      );
+      return;
+    }
+
+    const callPromise = handleMessage(message)
+      .catch((error) => {
+        const text = error instanceof Error ? error.message : String(error);
+        logDiagnostic(`Unhandled message error: ${text}`);
+        if (message?.id !== undefined && message?.id !== null) {
+          sendError(message.id, JSONRPC_INTERNAL_ERROR, text);
+        }
+      })
+      .finally(() => {
+        activeCalls.delete(callPromise);
+        void waitAndShutdownIfStdinEnded();
+      });
+
+    activeCalls.add(callPromise);
+  }
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    lineBuffer += chunk;
+    let newlineIndex = lineBuffer.indexOf("\n");
+    while (newlineIndex !== -1) {
+      const line = lineBuffer.slice(0, newlineIndex);
+      lineBuffer = lineBuffer.slice(newlineIndex + 1);
+      dispatchLine(line);
+      newlineIndex = lineBuffer.indexOf("\n");
+    }
+  });
+
+  process.stdin.on("end", () => {
+    if (lineBuffer.trim()) {
+      dispatchLine(lineBuffer);
+      lineBuffer = "";
+    }
+    stdinEnded = true;
+    void waitAndShutdownIfStdinEnded();
+  });
+
+  process.on("SIGTERM", () => {
+    void shutdownAndExit(0);
+  });
+
+  process.on("SIGINT", () => {
+    void shutdownAndExit(0);
+  });
+
+  process.stdout.on("error", (error) => {
+    if (error?.code === "EPIPE") {
+      void shutdownAndExit(0);
+    }
+  });
+}
+
+startServer();

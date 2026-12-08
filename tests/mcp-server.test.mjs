@@ -1,0 +1,317 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+
+import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const MCP_SERVER = path.join(ROOT, "plugins", "codex", "scripts", "mcp-server.mjs");
+
+/** Запускает MCP-сервер поверх stdio и предоставляет JSON-RPC клиент для тестов. */
+function startMcpHarness(env, cwd = ROOT) {
+  const child = spawn(process.execPath, [MCP_SERVER], {
+    cwd,
+    env,
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+
+  let buffer = "";
+  let nextId = 1;
+  const pending = new Map();
+  const notifications = [];
+  let stderr = "";
+
+  const exitPromise = new Promise((resolve) => {
+    child.on("exit", (code, signal) => {
+      for (const entry of pending.values()) {
+        entry.reject(new Error(`MCP server exited unexpectedly (${code ?? signal})`));
+      }
+      pending.clear();
+      resolve({ code, signal });
+    });
+  });
+
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    let idx = buffer.indexOf("\n");
+    while (idx !== -1) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      idx = buffer.indexOf("\n");
+      if (!line) {
+        continue;
+      }
+      const message = JSON.parse(line);
+      if (message.id !== undefined && message.id !== null) {
+        const handler = pending.get(message.id);
+        if (handler) {
+          pending.delete(message.id);
+          handler.resolve(message);
+        }
+      } else {
+        notifications.push(message);
+      }
+    }
+  });
+
+  function sendRaw(message) {
+    child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  function request(method, params = {}) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      sendRaw({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  function notify(method, params = {}) {
+    sendRaw({ jsonrpc: "2.0", method, params });
+  }
+
+  async function close() {
+    if (!child.stdin.writableEnded) {
+      child.stdin.end();
+    }
+    return exitPromise;
+  }
+
+  return {
+    child,
+    notifications,
+    getStderr: () => stderr,
+    request,
+    notify,
+    close
+  };
+}
+
+test("mcp-server exposes all 8 tools, handles errors safely, and shuts down broker on stdin close", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.mkdirSync(path.join(repo, "src"));
+  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const a = 1;\n");
+  run("git", ["add", "src/app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const a = 2;\n");
+
+  const harness = startMcpHarness(buildEnv(binDir), repo);
+  t.after(async () => {
+    if (harness.child.exitCode === null) {
+      harness.child.kill("SIGTERM");
+    }
+  });
+
+  const init = await harness.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" }
+  });
+  assert.equal(init.result.protocolVersion, "2025-03-26");
+  assert.equal(init.result.serverInfo.name, "codex-companion");
+  harness.notify("notifications/initialized", {});
+
+  const pong = await harness.request("ping");
+  assert.deepEqual(pong.result, {});
+
+  const listed = await harness.request("tools/list");
+  assert.deepEqual(
+    listed.result.tools.map((tool) => tool.name),
+    [
+      "codex_setup",
+      "codex_review",
+      "codex_adversarial_review",
+      "codex_task",
+      "codex_resume_candidate",
+      "codex_status",
+      "codex_result",
+      "codex_cancel"
+    ]
+  );
+
+  // Проверка codex_setup.
+  const setupRes = await harness.request("tools/call", {
+    name: "codex_setup",
+    arguments: { cwd: repo }
+  });
+  assert.equal(setupRes.result.isError, false);
+  assert.match(setupRes.result.content[0].text, /Status: ready/);
+
+  // Проверка foreground review + progress notifications.
+  const reviewRes = await harness.request("tools/call", {
+    name: "codex_review",
+    arguments: { cwd: repo },
+    _meta: { progressToken: "prog-review" }
+  });
+  assert.equal(reviewRes.result.isError, false);
+  assert.match(reviewRes.result.content[0].text, /No material issues found/);
+  assert.equal(
+    harness.notifications.some(
+      (n) => n.method === "notifications/progress" && n.params?.progressToken === "prog-review"
+    ),
+    true
+  );
+
+  // Проверка adversarial review.
+  const advRes = await harness.request("tools/call", {
+    name: "codex_adversarial_review",
+    arguments: { cwd: repo, focus: "check empty state" }
+  });
+  assert.equal(advRes.result.isError, false);
+  assert.match(advRes.result.content[0].text, /Missing empty-state guard/);
+
+  // Проверка codex_task с read-only, затем с write, затем с явным threadId и resumeLast.
+  const task1 = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "read-only diagnosis", sessionId: "mcp-sess-1" }
+  });
+  assert.equal(task1.result.isError, false);
+  const task1Text = task1.result.content[0].text;
+  assert.match(task1Text, /Handled the requested task/);
+  const threadMatch = task1Text.match(/Codex session ID: (\S+)/);
+  assert.ok(threadMatch, "expected Codex session ID in codex_task footer");
+  const thread1 = threadMatch[1];
+
+  const task2 = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "second fresh task", write: true, fresh: true, sessionId: "mcp-sess-1" }
+  });
+  assert.equal(task2.result.isError, false);
+  const thread2 = task2.result.content[0].text.match(/Codex session ID: (\S+)/)?.[1];
+  assert.ok(thread2 && thread2 !== thread1);
+
+  const resumeById = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, threadId: thread1, prompt: "continue thread 1", sessionId: "mcp-sess-1" }
+  });
+  assert.equal(resumeById.result.isError, false);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastTurnStart.threadId, thread1);
+
+  const candidate = await harness.request("tools/call", {
+    name: "codex_resume_candidate",
+    arguments: { cwd: repo, sessionId: "mcp-sess-1" }
+  });
+  assert.equal(candidate.result.isError, false);
+  assert.match(candidate.result.content[0].text, /"available": true/);
+
+  const resumeLast = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, resumeLast: true, prompt: "follow up latest", sessionId: "mcp-sess-1" }
+  });
+  assert.equal(resumeLast.result.isError, false);
+  assert.match(resumeLast.result.content[0].text, /Resumed the prior run/);
+
+  // Неизвестный инструмент и невалидные аргументы возвращают ошибки без падения сервера.
+  const unknownTool = await harness.request("tools/call", {
+    name: "codex_nonexistent",
+    arguments: { cwd: repo }
+  });
+  assert.equal(unknownTool.error.code, -32602);
+
+  const badArgs = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, extraField: true }
+  });
+  assert.equal(badArgs.result.isError, true);
+  assert.match(badArgs.result.content[0].text, /Unknown argument/);
+
+  const stillAlive = await harness.request("ping");
+  assert.deepEqual(stillAlive.result, {});
+
+  // Закрытие stdin должно завершить брокер и сам MCP-сервер с кодом 0.
+  const exit = await harness.close();
+  assert.equal(exit.code, 0, harness.getStderr());
+  assert.equal(loadBrokerSession(repo), null);
+});
+
+test("mcp-server handles background review and concurrent codex_status/codex_cancel during slow task", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "interruptible-slow-task");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello updated\n");
+
+  const harness = startMcpHarness(buildEnv(binDir), repo);
+  t.after(async () => {
+    if (harness.child.exitCode === null) {
+      harness.child.kill("SIGTERM");
+    }
+  });
+
+  await harness.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" }
+  });
+  harness.notify("notifications/initialized", {});
+
+  // Фоновый review через MCP должен вернуть jobId и затем успешно завершиться.
+  const bgReview = await harness.request("tools/call", {
+    name: "codex_review",
+    arguments: { cwd: repo, background: true, sessionId: "mcp-bg" }
+  });
+  assert.equal(bgReview.result.isError, false);
+  const bgJobId = bgReview.result.content[0].text.match(/(review-[a-z0-9-]+)/)?.[1];
+  assert.ok(bgJobId);
+
+  const waitedStatus = await harness.request("tools/call", {
+    name: "codex_status",
+    arguments: { cwd: repo, jobId: bgJobId, wait: true, timeoutMs: 15000 }
+  });
+  assert.equal(waitedStatus.result.isError, false);
+  assert.match(waitedStatus.result.content[0].text, /completed/);
+
+  const bgResult = await harness.request("tools/call", {
+    name: "codex_result",
+    arguments: { cwd: repo, jobId: bgJobId }
+  });
+  assert.equal(bgResult.result.isError, false);
+  assert.match(bgResult.result.content[0].text, /No material issues found/);
+
+  // Фоновая медленная задача + конкурентный status и cancel.
+  const slowBgTask = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "slow work", background: true, sessionId: "mcp-bg" }
+  });
+  const slowJobId = slowBgTask.result.content[0].text.match(/(task-[a-z0-9-]+)/)?.[1];
+  assert.ok(slowJobId);
+
+  // Ожидание перехода задачи в running или queued, а также параллельная проверка ping / status.
+  const [statusDuring, pingDuring] = await Promise.all([
+    harness.request("tools/call", {
+      name: "codex_status",
+      arguments: { cwd: repo, jobId: slowJobId }
+    }),
+    harness.request("ping")
+  ]);
+  assert.equal(statusDuring.result.isError, false);
+  assert.deepEqual(pingDuring.result, {});
+
+  const cancelled = await harness.request("tools/call", {
+    name: "codex_cancel",
+    arguments: { cwd: repo, jobId: slowJobId }
+  });
+  assert.equal(cancelled.result.isError, false);
+  assert.match(cancelled.result.content[0].text, /Cancelled/);
+
+  const exit = await harness.close();
+  assert.equal(exit.code, 0, harness.getStderr());
+});

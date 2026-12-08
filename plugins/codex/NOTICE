@@ -11,3 +11,10 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+---
+
+Unofficial Antigravity Adaptation Notice:
+codex-plugin-ag is an unofficial community adaptation for Google Antigravity,
+derived from openai/codex-plugin-cc under the Apache License, Version 2.0.
+Not affiliated with or endorsed by OpenAI.

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 
 import fs from "node:fs";
 import net from "node:net";
@@ -10,6 +11,20 @@ import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+const DEFAULT_BROKER_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const BROKER_IDLE_TIMEOUT_ENV = "CODEX_COMPANION_BROKER_IDLE_MS";
+
+/** Вычисляет таймаут простоя брокера в миллисекундах или null, если автозавершение отключено. */
+function resolveBrokerIdleTimeoutMs(rawValue = process.env[BROKER_IDLE_TIMEOUT_ENV]) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
+    return DEFAULT_BROKER_IDLE_TIMEOUT_MS;
+  }
+  const parsed = Number(rawValue);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return null;
+  }
+  return parsed;
+}
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -52,7 +67,7 @@ async function main() {
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint"]
+    valueOptions: ["cwd", "pid-file", "endpoint", "idle-timeout-ms"]
   });
 
   if (!options.endpoint) {
@@ -63,13 +78,41 @@ async function main() {
   const endpoint = String(options.endpoint);
   const listenTarget = parseBrokerEndpoint(endpoint);
   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
+  const idleTimeoutMs = resolveBrokerIdleTimeoutMs(options["idle-timeout-ms"]);
   writePidFile(pidFile);
 
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
+  let idleTimer = null;
+  let shuttingDown = false;
   const sockets = new Set();
+
+  /** Сбрасывает или запускает таймер завершения брокера при отсутствии активных клиентов. */
+  function refreshIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (idleTimeoutMs === null || shuttingDown) {
+      return;
+    }
+    if (sockets.size > 0 || activeRequestSocket || activeStreamSocket) {
+      return;
+    }
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (shuttingDown || sockets.size > 0 || activeRequestSocket || activeStreamSocket) {
+        return;
+      }
+      shutdown(server)
+        .catch(() => {})
+        .finally(() => {
+          process.exit(0);
+        });
+    }, idleTimeoutMs);
+  }
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
@@ -79,6 +122,7 @@ async function main() {
       activeStreamSocket = null;
       activeStreamThreadIds = null;
     }
+    refreshIdleTimer();
   }
 
   function routeNotification(message) {
@@ -95,11 +139,17 @@ async function main() {
         if (activeRequestSocket === target) {
           activeRequestSocket = null;
         }
+        refreshIdleTimer();
       }
     }
   }
 
   async function shutdown(server) {
+    shuttingDown = true;
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
     for (const socket of sockets) {
       socket.end();
     }
@@ -117,10 +167,12 @@ async function main() {
 
   const server = net.createServer((socket) => {
     sockets.add(socket);
+    refreshIdleTimer();
     socket.setEncoding("utf8");
     let buffer = "";
 
     socket.on("data", async (chunk) => {
+      refreshIdleTimer();
       buffer += chunk;
       let newlineIndex = buffer.indexOf("\n");
       while (newlineIndex !== -1) {
@@ -243,7 +295,9 @@ async function main() {
     process.exit(0);
   });
 
-  server.listen(listenTarget.path);
+  server.listen(listenTarget.path, () => {
+    refreshIdleTimer();
+  });
 }
 
 main().catch((error) => {

@@ -1,0 +1,17 @@
+{
+  "name": "codex",
+  "displayName": "Codex",
+  "version": "1.0.6",
+  "description": "Unofficial Antigravity adaptation of openai/codex-plugin-cc: run Codex code reviews, adversarial reviews, and delegated tasks via the local Codex CLI.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Community port (derived from OpenAI codex-plugin-cc)"
+  },
+  "homepage": "https://github.com/egoisticdesire/codex-plugin-ag",
+  "repository": "https://github.com/egoisticdesire/codex-plugin-ag",
+  "suggestedPrompts": [
+    "Run a Codex code review on my current uncommitted changes",
+    "Run an adversarial Codex review questioning the design and edge cases",
+    "Delegate debugging this failure to the codex-rescue subagent"
+  ]
+}

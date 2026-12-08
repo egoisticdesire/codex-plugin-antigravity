@@ -692,6 +692,7 @@ test("session start hook exports the Claude session id, transcript path, and plu
   });
 
   assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {});
   assert.equal(
     fs.readFileSync(envFile, "utf8"),
     `export CODEX_COMPANION_SESSION_ID='sess-current'\nexport CODEX_COMPANION_TRANSCRIPT_PATH='${transcriptPath}'\nexport CLAUDE_PLUGIN_DATA='${pluginDataDir}'\n`
@@ -986,7 +987,7 @@ test("review rejects focus text because it is native-review only", () => {
 
   assert.equal(result.status > 0, true);
   assert.match(result.stderr, /does not support custom focus text/i);
-  assert.match(result.stderr, /\/codex:adversarial-review focus on auth/i);
+  assert.match(result.stderr, /\/codex-adversarial-review focus on auth/i);
 });
 
 test("review rejects staged-only scope because it is native-review only", () => {
@@ -1031,7 +1032,7 @@ test("adversarial review rejects staged-only scope to match review target select
   assert.match(result.stderr, /Use one of: auto, working-tree, branch, or pass --base <ref>/i);
 });
 
-test("review accepts --background while still running as a tracked review job", () => {
+test("review --background enqueues a detached review-worker and tracks completion", async () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
@@ -1048,14 +1049,34 @@ test("review accepts --background while still running as a tracked review job", 
 
   assert.equal(launched.status, 0, launched.stderr);
   const launchPayload = JSON.parse(launched.stdout);
-  assert.equal(launchPayload.review, "Review");
-  assert.match(launchPayload.codex.stdout, /No material issues found/);
+  assert.equal(launchPayload.status, "queued");
+  assert.match(launchPayload.jobId, /^review-/);
+
+  const waitedStatus = run(
+    "node",
+    [SCRIPT, "status", launchPayload.jobId, "--wait", "--timeout-ms", "15000", "--json"],
+    {
+      cwd: repo,
+      env: buildEnv(binDir)
+    }
+  );
+  assert.equal(waitedStatus.status, 0, waitedStatus.stderr);
+  assert.equal(JSON.parse(waitedStatus.stdout).job.status, "completed");
+
+  const resultPayload = await waitFor(() => {
+    const result = run("node", [SCRIPT, "result", launchPayload.jobId, "--json"], {
+      cwd: repo,
+      env: buildEnv(binDir)
+    });
+    return result.status === 0 ? JSON.parse(result.stdout) : null;
+  });
+  assert.equal(resultPayload.storedJob.result.review, "Review");
+  assert.match(resultPayload.storedJob.result.codex.stdout, /No material issues found/);
 
   const status = run("node", [SCRIPT, "status"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
-
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /# Codex Status/);
   assert.match(status.stdout, /Codex Review/);
@@ -1145,7 +1166,7 @@ test("status shows phases, hints, and the latest finished job", () => {
   assert.match(result.stdout, /Active jobs:/);
   assert.match(result.stdout, /\| Job \| Kind \| Status \| Phase \| Elapsed \| Codex Session ID \| Summary \| Actions \|/);
   assert.match(result.stdout, /\| review-live \| review \| running \| reviewing \| .* \| thr_1 \| Review working tree diff \|/);
-  assert.match(result.stdout, /`\/codex:status review-live`<br>`\/codex:cancel review-live`/);
+  assert.match(result.stdout, /`\/codex-status review-live`<br>`\/codex-cancel review-live`/);
   assert.match(result.stdout, /Live details:/);
   assert.match(result.stdout, /Latest finished:/);
   assert.match(result.stdout, /Progress:/);
@@ -1958,14 +1979,14 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   });
   assert.equal(blocked.status, 0, blocked.stderr);
   const blockedPayload = JSON.parse(blocked.stdout);
-  assert.equal(blockedPayload.decision, "block");
+  assert.equal(blockedPayload.decision, "continue");
   assert.match(blockedPayload.reason, /Codex stop-time review found issues that still need fixes/i);
   assert.match(blockedPayload.reason, /Missing empty-state guard/i);
 
   const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
   assert.match(fakeState.lastTurnStart.prompt, /<task>/i);
   assert.match(fakeState.lastTurnStart.prompt, /<compact_output_contract>/i);
-  assert.match(fakeState.lastTurnStart.prompt, /Only review the work from the previous Claude turn/i);
+  assert.match(fakeState.lastTurnStart.prompt, /Only review the work from the previous agent turn/i);
   assert.match(fakeState.lastTurnStart.prompt, /I completed the refactor and updated the retry logic\./);
 
   const status = run("node", [SCRIPT, "status"], {
@@ -2030,10 +2051,10 @@ test("stop hook logs running tasks to stderr without blocking when the review ga
   });
 
   assert.equal(blocked.status, 0, blocked.stderr);
-  assert.equal(blocked.stdout.trim(), "");
+  assert.deepEqual(JSON.parse(blocked.stdout), {});
   assert.match(blocked.stderr, /Codex task task-live is still running/i);
-  assert.match(blocked.stderr, /\/codex:status/i);
-  assert.match(blocked.stderr, /\/codex:cancel task-live/i);
+  assert.match(blocked.stderr, /\/codex-status/i);
+  assert.match(blocked.stderr, /\/codex-cancel task-live/i);
 });
 
 test("stop hook allows the stop when the review gate is enabled and the stop-time review task is clean", () => {
@@ -2058,7 +2079,7 @@ test("stop hook allows the stop when the review gate is enabled and the stop-tim
   });
 
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.equal(allowed.stdout.trim(), "");
+  assert.deepEqual(JSON.parse(allowed.stdout), {});
 });
 
 test("stop hook does not block when Codex is unavailable even if the review gate is enabled", () => {
@@ -2083,9 +2104,9 @@ test("stop hook does not block when Codex is unavailable even if the review gate
   });
 
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.equal(allowed.stdout.trim(), "");
+  assert.deepEqual(JSON.parse(allowed.stdout), {});
   assert.match(allowed.stderr, /Codex is not set up for the review gate/i);
-  assert.match(allowed.stderr, /Run \/codex:setup/i);
+  assert.match(allowed.stderr, /Run \/codex-setup/i);
 });
 
 test("stop hook runs the actual task when auth status looks stale", () => {
@@ -2112,8 +2133,216 @@ test("stop hook runs the actual task when auth status looks stale", () => {
   assert.equal(allowed.status, 0, allowed.stderr);
   assert.doesNotMatch(allowed.stderr, /Codex is not set up for the review gate/i);
   const payload = JSON.parse(allowed.stdout);
-  assert.equal(payload.decision, "block");
+  assert.equal(payload.decision, "continue");
   assert.match(payload.reason, /Missing empty-state guard/i);
+});
+
+test("task --thread-id resumes the requested Codex thread explicitly", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const first = run("node", [SCRIPT, "task", "--json", "first thread task"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(first.status, 0, first.stderr);
+  const firstThreadId = JSON.parse(first.stdout).threadId;
+
+  const second = run("node", [SCRIPT, "task", "--fresh", "--json", "second thread task"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(second.status, 0, second.stderr);
+  const secondThreadId = JSON.parse(second.stdout).threadId;
+  assert.notEqual(secondThreadId, firstThreadId);
+
+  const resumed = run("node", [SCRIPT, "task", "--thread-id", firstThreadId, "follow up on first"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(fakeState.lastTurnStart.threadId, firstThreadId);
+  assert.equal(fakeState.lastTurnStart.prompt, "follow up on first");
+});
+
+test("adversarial-review --background enqueues a detached review-worker and saves structured findings", async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.mkdirSync(path.join(repo, "src"));
+  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const v = 1;\n");
+  run("git", ["add", "src/app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const v = 2;\n");
+
+  const launched = run("node", [SCRIPT, "adversarial-review", "--background", "--json", "focus on empty state"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(launched.status, 0, launched.stderr);
+  const launchPayload = JSON.parse(launched.stdout);
+  assert.equal(launchPayload.status, "queued");
+
+  const waited = run("node", [SCRIPT, "status", launchPayload.jobId, "--wait", "--timeout-ms", "15000", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(waited.status, 0, waited.stderr);
+  assert.equal(JSON.parse(waited.stdout).job.status, "completed");
+
+  const result = await waitFor(() => {
+    const out = run("node", [SCRIPT, "result", launchPayload.jobId], {
+      cwd: repo,
+      env: buildEnv(binDir)
+    });
+    return out.status === 0 ? out.stdout : null;
+  });
+  assert.match(result, /Missing empty-state guard/);
+});
+
+test("stop hook supports Antigravity camelCase fields, transcriptPath, terminationReason, and continuation guard", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(setup.status, 0, setup.stderr);
+
+  const transcriptPath = path.join(makeTempDir(), "transcript.jsonl");
+  fs.writeFileSync(
+    transcriptPath,
+    `${JSON.stringify({ plannerResponse: { response: "Transcript assistant edit summary." } })}\n`,
+    "utf8"
+  );
+
+  // Прерывание пользователем должно пропускать stop-gate без вызова Codex.
+  const canceled = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({
+      conversationId: "conv-1",
+      workspacePaths: [repo],
+      transcriptPath,
+      terminationReason: "USER_CANCELED",
+      continuationActive: false
+    })
+  });
+  assert.equal(canceled.status, 0, canceled.stderr);
+  assert.deepEqual(JSON.parse(canceled.stdout), {});
+  assert.equal(fs.existsSync(fakeStatePath), true);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastTurnStart, undefined);
+
+  // Достижение лимита продолжений должно предотвращать зацикливание.
+  const loopGuarded = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({
+      conversationId: "conv-1",
+      workspacePaths: [repo],
+      transcriptPath,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: true,
+      executionNum: 2
+    })
+  });
+  assert.equal(loopGuarded.status, 0, loopGuarded.stderr);
+  assert.deepEqual(JSON.parse(loopGuarded.stdout), {});
+
+  // Обычное завершение с transcriptPath должно передать ответ ассистента в Codex и вернуть decision: continue.
+  const checked = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({
+      conversationId: "conv-1",
+      workspacePaths: [repo],
+      transcriptPath,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+      executionNum: 0
+    })
+  });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(checked.stdout).decision, "continue");
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.match(fakeState.lastTurnStart.prompt, /Transcript assistant edit summary\./);
+});
+
+test("session start cleans up dead stale broker state without touching live brokers", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  saveBrokerSession(repo, {
+    endpoint: `unix:${path.join(makeTempDir(), "dead-broker.sock")}`,
+    pidFile: path.join(makeTempDir(), "missing.pid"),
+    logFile: path.join(makeTempDir(), "missing.log")
+  });
+  assert.notEqual(loadBrokerSession(repo), null);
+
+  const result = run("node", [SESSION_HOOK, "SessionStart"], {
+    cwd: repo,
+    input: JSON.stringify({
+      hookEventName: "SessionStart",
+      conversationId: "conv-stale",
+      workspacePaths: [repo]
+    })
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {});
+  assert.equal(loadBrokerSession(repo), null);
+});
+
+test("app-server-broker shuts down automatically after idle timeout", async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const socketDir = makeTempDir();
+  const endpoint = `unix:${path.join(socketDir, "idle-broker.sock")}`;
+  const pidFile = path.join(socketDir, "broker.pid");
+  const brokerScript = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
+
+  const broker = spawn(
+    process.execPath,
+    [brokerScript, "serve", "--endpoint", endpoint, "--cwd", repo, "--pid-file", pidFile],
+    {
+      cwd: repo,
+      env: {
+        ...buildEnv(binDir),
+        CODEX_COMPANION_BROKER_IDLE_MS: "200"
+      },
+      stdio: "ignore"
+    }
+  );
+
+  const exited = await new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      broker.kill("SIGKILL");
+      resolve(null);
+    }, 5000);
+    broker.on("exit", (code) => {
+      clearTimeout(timeout);
+      resolve(code);
+    });
+  });
+
+  assert.equal(exited, 0);
+  assert.equal(fs.existsSync(pidFile), false);
 });
 
 test("commands lazily start and reuse one shared app-server after first use", async () => {

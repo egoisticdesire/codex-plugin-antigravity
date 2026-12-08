@@ -40,6 +40,32 @@ test("resolveStateDir uses CLAUDE_PLUGIN_DATA when it is provided", () => {
   }
 });
 
+test("resolveStateDir prefers PLUGIN_DATA over CLAUDE_PLUGIN_DATA", () => {
+  const workspace = makeTempDir();
+  const antigravityDataDir = makeTempDir();
+  const legacyDataDir = makeTempDir();
+  const previousPluginData = process.env.PLUGIN_DATA;
+  const previousClaudeData = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.PLUGIN_DATA = antigravityDataDir;
+  process.env.CLAUDE_PLUGIN_DATA = legacyDataDir;
+
+  try {
+    const stateDir = resolveStateDir(workspace);
+    assert.equal(stateDir.startsWith(path.join(antigravityDataDir, "state")), true);
+  } finally {
+    if (previousPluginData == null) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = previousPluginData;
+    }
+    if (previousClaudeData == null) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousClaudeData;
+    }
+  }
+});
+
 test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", () => {
   const workspace = makeTempDir();
   const stateFile = resolveStateFile(workspace);

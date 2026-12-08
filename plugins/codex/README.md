@@ -1,0 +1,18 @@
+# Codex Plugin for Google Antigravity
+
+Unofficial Antigravity adaptation of [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) (Apache-2.0).
+
+## Install
+
+```bash
+agy plugin install https://github.com/egoisticdesire/codex-plugin-ag/tree/main/plugins/codex
+```
+
+## Components
+
+- **MCP Server (`companion`)**: `scripts/mcp-server.mjs` exposes `codex_setup`, `codex_review`, `codex_adversarial_review`, `codex_task`, `codex_resume_candidate`, `codex_status`, `codex_result`, and `codex_cancel`.
+- **Subagent (`codex-rescue`)**: `agents/codex-rescue.md` forwards tasks to `codex_companion` / `codex_task`.
+- **Skills**: `/codex-setup`, `/codex-review`, `/codex-adversarial-review`, `/codex-rescue`, `/codex-status`, `/codex-result`, `/codex-cancel`, plus internal `codex-cli-runtime`, `codex-result-handling`, and `gpt-5-4-prompting`.
+- **Hooks**: `hooks.json` configures `SessionStart` stale broker cleanup and the optional `Stop` review gate.
+
+See the repository [README](../../README.md), [LICENSE](./LICENSE), and [NOTICE](./NOTICE) for usage and attribution details.

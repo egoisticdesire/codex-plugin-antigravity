@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -39,33 +40,13 @@ const TARGETS = [
     ]
   },
   {
-    file: "plugins/codex/.claude-plugin/plugin.json",
+    file: "plugins/codex/plugin.json",
     values: [
       {
         label: "version",
         get: (json) => json.version,
         set: (json, version) => {
           json.version = version;
-        }
-      }
-    ]
-  },
-  {
-    file: ".claude-plugin/marketplace.json",
-    values: [
-      {
-        label: "metadata.version",
-        get: (json) => json.metadata?.version,
-        set: (json, version) => {
-          requireObject(json.metadata, ".claude-plugin/marketplace.json metadata");
-          json.metadata.version = version;
-        }
-      },
-      {
-        label: "plugins[codex].version",
-        get: (json) => findMarketplacePlugin(json).version,
-        set: (json, version) => {
-          findMarketplacePlugin(json).version = version;
         }
       }
     ]
@@ -129,12 +110,6 @@ function requireObject(value, label) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(`Expected ${label} to be an object.`);
   }
-}
-
-function findMarketplacePlugin(json) {
-  const plugin = json.plugins?.find((entry) => entry?.name === "codex");
-  requireObject(plugin, ".claude-plugin/marketplace.json plugins[codex]");
-  return plugin;
 }
 
 function readJson(root, file) {
