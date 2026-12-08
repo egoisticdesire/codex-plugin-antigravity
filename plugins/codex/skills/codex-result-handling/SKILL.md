@@ -4,6 +4,8 @@ description: Internal guidance for presenting Codex companion output back to the
 user-invocable: false
 ---
 
+<!-- Modified from openai/codex-plugin-cc for Google Antigravity. -->
+
 # Codex Result Handling
 
 When the helper or `codex_companion` MCP tool returns Codex output:

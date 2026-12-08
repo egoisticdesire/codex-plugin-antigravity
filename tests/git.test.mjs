@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -209,4 +210,23 @@ test("collectReviewContext keeps untracked file content in lightweight working t
   assert.doesNotMatch(context.content, /TRACKED_MARKER_[AB]/);
   assert.match(context.content, /## Untracked Files/);
   assert.match(context.content, /UNTRACKED_RISK_MARKER/);
+});
+
+test("collectReviewContext does not follow untracked symlinks outside the repository", () => {
+  const outerDir = makeTempDir();
+  const secretPath = path.join(outerDir, "secret.txt");
+  fs.writeFileSync(secretPath, "TOP_SECRET_EXTERNAL_TOKEN\n", "utf8");
+
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.symlinkSync(secretPath, path.join(cwd, "leaked-link.txt"));
+
+  const target = resolveReviewTarget(cwd, { scope: "working-tree" });
+  const context = collectReviewContext(cwd, target);
+
+  assert.doesNotMatch(context.content, /TOP_SECRET_EXTERNAL_TOKEN/);
+  assert.match(context.content, /### leaked-link\.txt\n\(skipped: symlink not followed\)/);
 });

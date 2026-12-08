@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -31,6 +32,7 @@ test("Antigravity plugin manifest, mcp_config, and hooks are present without Cla
   const mcpConfig = JSON.parse(read("mcp_config.json"));
   assert.equal(mcpConfig.mcpServers.companion.command, "node");
   assert.deepEqual(mcpConfig.mcpServers.companion.args, ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"]);
+  assert.equal(mcpConfig.mcpServers.companion.timeoutSeconds >= 300, true);
 
   const hooks = JSON.parse(read("hooks.json"));
   assert.equal(Array.isArray(hooks["codex-session-lifecycle"].SessionStart), true);
@@ -89,7 +91,8 @@ test("codex-rescue subagent and skill route through codex_companion codex_task",
 
   assert.match(agent, /^subagent: true$/m);
   assert.match(agent, /^mainAgent: false$/m);
-  assert.match(agent, /- call_mcp_tool/);
+  assert.match(agent, /^inheritMcp: true$/m);
+  assert.doesNotMatch(agent, /- call_mcp_tool/);
   assert.match(agent, /ServerName.*codex_companion/);
   assert.match(agent, /ToolName.*codex_task/);
   assert.match(agent, /gpt-5\.3-codex-spark/);

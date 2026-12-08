@@ -14,7 +14,7 @@ Delegate a debugging, investigation, consultation, or implementation task to the
    - Check for a resumable thread by calling `call_mcp_tool`:
      - `ServerName`: `"codex_companion"`
      - `ToolName`: `"codex_resume_candidate"`
-     - `Arguments`: `{ cwd }`
+     - `Arguments`: `{ cwd, sessionId }` (omit `sessionId` if unknown).
    - If the response reports `"available": true`, use `ask_question` once with two choices:
      - `Continue current Codex thread`
      - `Start a new Codex thread`
@@ -26,7 +26,7 @@ Delegate a debugging, investigation, consultation, or implementation task to the
 Invoke `invoke_subagent`:
 - `TypeName`: `"codex-rescue"`
 - `Role`: `"Codex Rescue Delegate"`
-- `Prompt`: Include `cwd: <absolute workspace path>`, the user's request, and any runtime/routing flags (`--background`, `--wait`, `--resume`, `--fresh`, `--thread-id <id>`, `--write` or `--read-only`, `--model <name>`, `--effort <level>`). Leave `--model` and `--effort` unset unless explicitly requested.
+- `Prompt`: Include `cwd: <absolute workspace path>`, `sessionId: <conversation id>` when known (to isolate concurrent conversations in the same workspace), the user's request, and any runtime/routing flags (`--background`, `--wait`, `--resume`, `--fresh`, `--thread-id <id>`, `--write` or `--read-only`, `--model <name>`, `--effort <level>`). Leave `--model` and `--effort` unset unless explicitly requested.
 
 ## Output Rules
 

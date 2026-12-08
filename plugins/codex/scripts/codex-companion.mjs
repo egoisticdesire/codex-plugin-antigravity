@@ -26,10 +26,10 @@ function printUsage() {
     [
       "Usage:",
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
-      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
-      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--thread-id <id>|--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
-      "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
+      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>]",
+      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>] [focus text]",
+      "  node scripts/codex-companion.mjs task [--wait|--background] [--write] [--prompt-file <path>] [--thread-id <id>|--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs status [job-id] [--all] [--wait] [--timeout-ms <ms>] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
     ].join("\n")
@@ -130,7 +130,7 @@ async function handleReviewCommand(argv, reviewName) {
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file", "thread-id"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "wait"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "wait", "non-resumable"],
     aliasMap: {
       m: "model"
     }
@@ -150,6 +150,7 @@ async function handleTask(argv) {
     fresh: Boolean(options.fresh),
     background: Boolean(options.background),
     wait: Boolean(options.wait),
+    resumable: !options["non-resumable"],
     logProgressToStderr: !options.json && !options.background
   });
 

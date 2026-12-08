@@ -5,14 +5,15 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
+import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 import {
   clearBrokerSession,
   LOG_FILE_ENV,
   loadBrokerSession,
   PID_FILE_ENV,
+  probeBrokerEndpoint,
   sendBrokerShutdown,
-  teardownBrokerSession,
-  waitForBrokerEndpoint
+  teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
 import { terminateProcessTree } from "./lib/process.mjs";
 import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
@@ -56,11 +57,17 @@ async function cleanupStaleBrokerSession(cwd) {
     return;
   }
 
-  const ready = brokerSession.endpoint
-    ? await waitForBrokerEndpoint(brokerSession.endpoint, STALE_BROKER_PROBE_TIMEOUT_MS).catch(() => false)
-    : false;
-  if (ready) {
+  const probeStatus = brokerSession.endpoint
+    ? await probeBrokerEndpoint(brokerSession.endpoint, STALE_BROKER_PROBE_TIMEOUT_MS).catch(() => "unreachable")
+    : "unreachable";
+  if (probeStatus === "ready") {
     return;
+  }
+  if (probeStatus === "permission-denied" && brokerSession.endpoint) {
+    const target = parseBrokerEndpoint(brokerSession.endpoint);
+    if (target.kind === "unix" && fs.existsSync(target.path)) {
+      return;
+    }
   }
 
   teardownBrokerSession({

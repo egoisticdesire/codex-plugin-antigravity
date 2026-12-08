@@ -14,7 +14,7 @@ import { getConfig, listJobs } from "./lib/state.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
-const STOP_REVIEW_TIMEOUT_MS = 15 * 60 * 1000;
+const STOP_REVIEW_TIMEOUT_MS = 14 * 60 * 1000;
 const MAX_STOP_REVIEW_CONTINUATIONS = 2;
 const TRANSCRIPT_TAIL_LIMIT_BYTES = 64 * 1024;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -42,18 +42,34 @@ function logNote(message) {
   process.stderr.write(`${message}\n`);
 }
 
-/** Resolves the workspace directory from the hook payload or current working directory. */
-function resolveHookCwd(input = {}) {
+/** Collects unique workspace directories from the Stop hook payload or process cwd. */
+function collectHookWorkspaces(input = {}) {
+  const candidates = [];
   if (typeof input.cwd === "string" && input.cwd.trim()) {
-    return input.cwd.trim();
+    candidates.push(input.cwd.trim());
   }
   if (Array.isArray(input.workspacePaths)) {
-    const first = input.workspacePaths.find((entry) => typeof entry === "string" && entry.trim());
-    if (first) {
-      return first.trim();
+    for (const entry of input.workspacePaths) {
+      if (typeof entry === "string" && entry.trim()) {
+        candidates.push(entry.trim());
+      }
     }
   }
-  return process.cwd();
+  if (candidates.length === 0) {
+    candidates.push(process.cwd());
+  }
+
+  const seenRoots = new Set();
+  const workspaces = [];
+  for (const candidate of candidates) {
+    const root = resolveWorkspaceRoot(candidate);
+    if (seenRoots.has(root)) {
+      continue;
+    }
+    seenRoots.add(root);
+    workspaces.push({ cwd: candidate, workspaceRoot: root });
+  }
+  return workspaces;
 }
 
 /** Resolves the active conversation or session ID from the hook payload or environment. */
@@ -61,19 +77,27 @@ function resolveHookSessionId(input = {}) {
   return input.conversationId || input.session_id || process.env[SESSION_ID_ENV] || null;
 }
 
-/** Filters tracked jobs to the current session when a session ID is available. */
+/** Filters tracked jobs to the current session while keeping unscoped MCP jobs visible. */
 function filterJobsForCurrentSession(jobs, input = {}) {
   const sessionId = resolveHookSessionId(input);
   if (!sessionId) {
     return jobs;
   }
-  return jobs.filter((job) => job.sessionId === sessionId);
+  return jobs.filter((job) => job.sessionId === sessionId || !job.sessionId);
 }
 
 /** Extracts assistant text content from a transcript JSON entry. */
 function extractAssistantTextFromEntry(entry) {
   if (!entry || typeof entry !== "object") {
     return "";
+  }
+
+  if (
+    (entry.type === "PLANNER_RESPONSE" || (entry.source === "MODEL" && entry.type !== "GENERIC")) &&
+    typeof entry.content === "string" &&
+    entry.content.trim()
+  ) {
+    return entry.content.trim();
   }
 
   const directCandidates = [
@@ -129,8 +153,15 @@ function extractLastAssistantMessage(input = {}) {
     try {
       const length = stats.size - startOffset;
       const buffer = Buffer.alloc(length);
-      fs.readSync(fd, buffer, 0, length, startOffset);
-      rawTail = buffer.toString("utf8");
+      let totalRead = 0;
+      while (totalRead < length) {
+        const bytesRead = fs.readSync(fd, buffer, totalRead, length - totalRead, startOffset + totalRead);
+        if (bytesRead <= 0) {
+          break;
+        }
+        totalRead += bytesRead;
+      }
+      rawTail = buffer.subarray(0, totalRead).toString("utf8");
     } finally {
       fs.closeSync(fd);
     }
@@ -216,9 +247,10 @@ function runStopReview(cwd, input = {}) {
     ...process.env,
     ...(sessionId ? { [SESSION_ID_ENV]: sessionId } : {})
   };
-  const result = spawnSync(process.execPath, [scriptPath, "task", "--json", prompt], {
+  const result = spawnSync(process.execPath, [scriptPath, "task", "--json", "--non-resumable"], {
     cwd,
     env: childEnv,
+    input: prompt,
     encoding: "utf8",
     timeout: STOP_REVIEW_TIMEOUT_MS
   });
@@ -227,7 +259,7 @@ function runStopReview(cwd, input = {}) {
     return {
       ok: false,
       reason:
-        "The stop-time Codex review task timed out after 15 minutes. Run /codex-review --wait manually or bypass the gate."
+        "The stop-time Codex review task timed out after 14 minutes. Run /codex-review --wait manually or bypass the gate."
     };
   }
 
@@ -260,7 +292,7 @@ function shouldSkipStopReview(input = {}) {
   }
 
   if (input.continuationActive) {
-    const executionNum = input.executionNum === undefined ? MAX_STOP_REVIEW_CONTINUATIONS : Number(input.executionNum);
+    const executionNum = input.executionNum == null ? MAX_STOP_REVIEW_CONTINUATIONS : Number(input.executionNum);
     if (!Number.isFinite(executionNum) || executionNum >= MAX_STOP_REVIEW_CONTINUATIONS) {
       return true;
     }
@@ -272,43 +304,47 @@ function shouldSkipStopReview(input = {}) {
 /** Entrypoint for the Antigravity Stop review gate hook. */
 function main() {
   const input = readHookInput();
-  const cwd = resolveHookCwd(input);
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const config = getConfig(workspaceRoot);
+  const workspaces = collectHookWorkspaces(input);
+  const runningNotes = [];
+  const enabledWorkspaces = [];
 
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), input));
-  const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
-  const runningTaskNote = runningJob
-    ? `Codex task ${runningJob.id} is still running. Check /codex-status and use /codex-cancel ${runningJob.id} if you want to stop it before ending the session.`
-    : null;
+  for (const workspace of workspaces) {
+    const config = getConfig(workspace.workspaceRoot);
+    const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspace.workspaceRoot), input));
+    const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
+    if (runningJob) {
+      runningNotes.push(
+        `Codex task ${runningJob.id} is still running. Check /codex-status and use /codex-cancel ${runningJob.id} if you want to stop it before ending the session.`
+      );
+    }
+    if (config.stopReviewGate) {
+      enabledWorkspaces.push(workspace);
+    }
+  }
 
-  if (!config.stopReviewGate) {
+  const runningTaskNote = runningNotes.length > 0 ? runningNotes.join(" ") : null;
+
+  if (enabledWorkspaces.length === 0 || shouldSkipStopReview(input)) {
     logNote(runningTaskNote);
     emitOutput({});
     return;
   }
 
-  if (shouldSkipStopReview(input)) {
-    logNote(runningTaskNote);
-    emitOutput({});
-    return;
-  }
+  for (const workspace of enabledWorkspaces) {
+    const setupNote = buildSetupNote(workspace.cwd);
+    if (setupNote) {
+      logNote(setupNote);
+      continue;
+    }
 
-  const setupNote = buildSetupNote(cwd);
-  if (setupNote) {
-    logNote(setupNote);
-    logNote(runningTaskNote);
-    emitOutput({});
-    return;
-  }
-
-  const review = runStopReview(cwd, input);
-  if (!review.ok) {
-    emitOutput({
-      decision: "continue",
-      reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason
-    });
-    return;
+    const review = runStopReview(workspace.cwd, input);
+    if (!review.ok) {
+      emitOutput({
+        decision: "continue",
+        reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason
+      });
+      return;
+    }
   }
 
   logNote(runningTaskNote);

@@ -1,11 +1,16 @@
+// Modified from openai/codex-plugin-cc for Google Antigravity.
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
 
 import { makeTempDir } from "./helpers.mjs";
 import {
+  readJobFile,
   resolveJobFile,
   resolveJobLogFile,
   resolveJobsDir,
@@ -164,4 +169,94 @@ test("saveState and writeJobFile persist valid JSON without leaving temp files",
     fs.readdirSync(jobsDir).some((entry) => entry.endsWith(".tmp")),
     false
   );
+});
+
+test("resolveJobFile and resolveJobLogFile reject path traversal job IDs", () => {
+  const workspace = makeTempDir();
+  assert.throws(() => resolveJobFile(workspace, "../escape"), /Invalid Codex job ID/);
+  assert.throws(() => resolveJobLogFile(workspace, "nested/escape"), /Invalid Codex job ID/);
+  assert.throws(() => resolveJobFile(workspace, ".."), /Invalid Codex job ID/);
+});
+
+test("state files and fallback directories use restrictive permissions on Unix", { skip: process.platform === "win32" }, () => {
+  const workspace = makeTempDir();
+  const previousPluginData = process.env.PLUGIN_DATA;
+  const previousCodexPluginData = process.env.CODEX_PLUGIN_DATA;
+  delete process.env.PLUGIN_DATA;
+  delete process.env.CODEX_PLUGIN_DATA;
+
+  try {
+    const stateDir = resolveStateDir(workspace);
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid != null) {
+      assert.equal(stateDir.includes(`codex-companion-${uid}`), true);
+    }
+
+    saveState(workspace, {
+      version: 1,
+      config: { stopReviewGate: false },
+      jobs: [{ id: "job-perm", status: "queued", updatedAt: "2026-12-08T10:00:00.000Z" }]
+    });
+    const jobFile = writeJobFile(workspace, "job-perm", { id: "job-perm", status: "queued" });
+
+    assert.equal(fs.statSync(stateDir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(resolveJobsDir(workspace)).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(resolveStateFile(workspace)).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(jobFile).mode & 0o777, 0o600);
+  } finally {
+    if (previousPluginData != null) {
+      process.env.PLUGIN_DATA = previousPluginData;
+    }
+    if (previousCodexPluginData != null) {
+      process.env.CODEX_PLUGIN_DATA = previousCodexPluginData;
+    }
+  }
+});
+
+test("concurrent cross-process updateState preserves both job records and job files", async () => {
+  const workspace = makeTempDir();
+  const stateModuleUrl = pathToFileURL(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), "../plugins/codex/scripts/lib/state.mjs")
+  ).href;
+
+  function runWorker(prefix) {
+    return new Promise((resolve, reject) => {
+      const script = [
+        `import { upsertJob, writeJobFile } from ${JSON.stringify(stateModuleUrl)};`,
+        `const workspace = process.argv[1];`,
+        `const prefix = process.argv[2];`,
+        `for (let i = 0; i < 10; i += 1) {`,
+        `  const id = prefix + "-" + i;`,
+        `  writeJobFile(workspace, id, { id, status: "running", seq: i });`,
+        `  upsertJob(workspace, { id, status: "running", seq: i });`,
+        `}`
+      ].join("\n");
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script, workspace, prefix], {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let stderr = "";
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("exit", (code) => {
+        if (code !== 0) {
+          reject(new Error(`Worker ${prefix} failed (${code}): ${stderr}`));
+        } else {
+          resolve();
+        }
+      });
+    });
+  }
+
+  await Promise.all([runWorker("proc-a"), runWorker("proc-b")]);
+
+  const saved = JSON.parse(fs.readFileSync(resolveStateFile(workspace), "utf8"));
+  const ids = new Set(saved.jobs.map((job) => job.id));
+  for (let i = 0; i < 10; i += 1) {
+    assert.equal(ids.has(`proc-a-${i}`), true);
+    assert.equal(ids.has(`proc-b-${i}`), true);
+    assert.equal(readJobFile(resolveJobFile(workspace, `proc-a-${i}`)).status, "running");
+    assert.equal(readJobFile(resolveJobFile(workspace, `proc-b-${i}`)).status, "running");
+  }
+  assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), ".state.lock")), false);
 });

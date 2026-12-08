@@ -4,6 +4,8 @@ description: Internal helper contract for calling the codex_companion MCP runtim
 user-invocable: false
 ---
 
+<!-- Modified from openai/codex-plugin-cc for Google Antigravity. -->
+
 # Codex Runtime
 
 Use this skill only inside the `codex-rescue` subagent.

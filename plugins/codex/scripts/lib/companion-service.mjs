@@ -113,8 +113,21 @@ export function resolveCommandWorkspace(cwd) {
   return resolveWorkspaceRoot(resolveCommandCwd(cwd));
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms, signal = null) {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Operation aborted."));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Operation aborted."));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function shorten(text, limit = SUMMARY_TEXT_LIMIT) {
@@ -157,6 +170,8 @@ function findLatestResumableTaskJob(jobs) {
     jobs.find(
       (job) =>
         job.jobClass === "task" &&
+        job.resumable !== false &&
+        job.title !== "Codex Stop Gate Review" &&
         job.threadId &&
         job.status !== "queued" &&
         job.status !== "running"
@@ -255,7 +270,17 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
   };
 }
 
-function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false, sessionId = null }) {
+function createCompanionJob({
+  prefix,
+  kind,
+  title,
+  workspaceRoot,
+  jobClass,
+  summary,
+  write = false,
+  sessionId = null,
+  resumable = true
+}) {
   return createJobRecord(
     {
       id: generateJobId(prefix),
@@ -265,7 +290,8 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
       workspaceRoot,
       jobClass,
       summary,
-      write
+      write,
+      ...(resumable === false ? { resumable: false } : {})
     },
     { sessionId }
   );
@@ -288,7 +314,7 @@ function renderQueuedJobLaunch(payload) {
 }
 
 function spawnDetachedWorker(cwd, workerSubcommand, jobId) {
-  const child = spawn(
+  return spawn(
     process.execPath,
     [COMPANION_SCRIPT_PATH, workerSubcommand, "--cwd", cwd, "--job-id", jobId],
     {
@@ -299,11 +325,25 @@ function spawnDetachedWorker(cwd, workerSubcommand, jobId) {
       windowsHide: true
     }
   );
-  child.unref();
-  return child;
 }
 
-function enqueueBackgroundJob(cwd, job, workerSubcommand, request) {
+function awaitDetachedWorkerSpawn(child) {
+  return new Promise((resolve, reject) => {
+    const onSpawn = () => {
+      child.off("error", onError);
+      child.unref();
+      resolve(child);
+    };
+    const onError = (error) => {
+      child.off("spawn", onSpawn);
+      reject(error);
+    };
+    child.once("spawn", onSpawn);
+    child.once("error", onError);
+  });
+}
+
+async function enqueueBackgroundJob(cwd, job, workerSubcommand, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
@@ -312,6 +352,7 @@ function enqueueBackgroundJob(cwd, job, workerSubcommand, request) {
     status: "queued",
     phase: "queued",
     pid: null,
+    executionMode: "worker",
     logFile,
     request
   };
@@ -319,6 +360,31 @@ function enqueueBackgroundJob(cwd, job, workerSubcommand, request) {
   upsertJob(job.workspaceRoot, queuedRecord);
 
   const child = spawnDetachedWorker(cwd, workerSubcommand, job.id);
+  try {
+    await awaitDetachedWorkerSpawn(child);
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const completedAt = nowIso();
+    appendLogLine(logFile, `Failed to spawn background worker: ${errorMessage}`);
+    writeJobFile(job.workspaceRoot, job.id, {
+      ...queuedRecord,
+      status: "failed",
+      phase: "failed",
+      pid: null,
+      errorMessage,
+      completedAt
+    });
+    upsertJob(job.workspaceRoot, {
+      id: job.id,
+      status: "failed",
+      phase: "failed",
+      pid: null,
+      errorMessage,
+      completedAt
+    });
+    throw error;
+  }
+
   if (child.pid != null) {
     updateState(job.workspaceRoot, (state) => {
       const targetJob = state.jobs.find((entry) => entry.id === job.id);
@@ -496,6 +562,7 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
+  const isResumable = request.resumable !== false;
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
@@ -504,10 +571,11 @@ async function executeTaskRun(request) {
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
-    persistThread: true,
-    threadName: resumeThreadId
-      ? null
-      : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
+    persistThread: isResumable,
+    threadName:
+      resumeThreadId || !isResumable
+        ? null
+        : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
@@ -587,10 +655,13 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
   const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
   const deadline = Date.now() + timeoutMs;
+  if (options.signal?.aborted) {
+    throw new Error("Operation aborted.");
+  }
   let snapshot = buildSingleJobSnapshot(cwd, reference);
 
   while (isActiveJobStatus(snapshot.job.status) && Date.now() < deadline) {
-    await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+    await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())), options.signal ?? null);
     snapshot = buildSingleJobSnapshot(cwd, reference);
   }
 
@@ -640,6 +711,7 @@ export async function runReview({
   reviewName = "Review",
   background = false,
   wait = false,
+  inProcess = false,
   sessionId = null,
   onProgress = null,
   logProgressToStderr = false
@@ -672,7 +744,7 @@ export async function runReview({
   if (background) {
     ensureCodexAvailable(cwd);
     ensureGitRepository(cwd);
-    return enqueueBackgroundJob(cwd, job, "review-worker", {
+    return await enqueueBackgroundJob(cwd, job, "review-worker", {
       cwd,
       base: base ?? null,
       scope: scope ?? null,
@@ -696,7 +768,7 @@ export async function runReview({
         reviewName,
         onProgress: composeProgress(progress, onProgress)
       }),
-    { logFile }
+    { logFile, executionOwner: inProcess ? "in-process" : "worker" }
   );
 
   return {
@@ -722,6 +794,8 @@ export async function runTask({
   fresh = false,
   background = false,
   wait = false,
+  resumable = true,
+  inProcess = false,
   sessionId = null,
   onProgress = null,
   logProgressToStderr = false
@@ -754,6 +828,7 @@ export async function runTask({
     prompt: trimmedPrompt,
     resumeLast: Boolean(resumeLast || normalizedThreadId)
   });
+  const isResumable = resumable !== false && !String(trimmedPrompt).includes(STOP_REVIEW_TASK_MARKER);
   const job = createCompanionJob({
     prefix: "task",
     kind: "task",
@@ -762,12 +837,13 @@ export async function runTask({
     jobClass: "task",
     summary: taskMetadata.summary,
     write: isWrite,
-    sessionId: effectiveSessionId
+    sessionId: effectiveSessionId,
+    resumable: isResumable
   });
 
   if (background) {
     ensureCodexAvailable(cwd);
-    return enqueueBackgroundJob(cwd, job, "task-worker", {
+    return await enqueueBackgroundJob(cwd, job, "task-worker", {
       cwd,
       model: normalizedModel,
       effort: normalizedEffort,
@@ -775,6 +851,7 @@ export async function runTask({
       write: isWrite,
       threadId: normalizedThreadId,
       resumeLast: Boolean(resumeLast),
+      resumable: isResumable,
       sessionId: effectiveSessionId,
       jobId: job.id
     });
@@ -792,11 +869,12 @@ export async function runTask({
         write: isWrite,
         threadId: normalizedThreadId,
         resumeLast: Boolean(resumeLast),
+        resumable: isResumable,
         sessionId: effectiveSessionId,
         jobId: job.id,
         onProgress: composeProgress(progress, onProgress)
       }),
-    { logFile }
+    { logFile, executionOwner: inProcess ? "in-process" : "worker" }
   );
 
   return {
@@ -851,13 +929,14 @@ export async function getStatus({
   wait = false,
   timeoutMs = null,
   pollIntervalMs = null,
+  signal = null,
   sessionId = null
 } = {}) {
   const cwd = resolveCommandCwd(rawCwd);
   const reference = String(jobId ?? "").trim();
   if (reference) {
     const payload = wait
-      ? await waitForSingleJobSnapshot(cwd, reference, { timeoutMs, pollIntervalMs })
+      ? await waitForSingleJobSnapshot(cwd, reference, { timeoutMs, pollIntervalMs, signal })
       : buildSingleJobSnapshot(cwd, reference);
     return {
       payload,
@@ -919,7 +998,11 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
     );
   }
 
-  terminateProcessTree(job.pid ?? Number.NaN);
+  const executionMode = existing.executionMode ?? job.executionMode ?? "worker";
+  const targetPid = job.pid ?? existing.pid ?? null;
+  if (executionMode !== "in-process" && targetPid !== process.pid && Number.isInteger(targetPid) && targetPid > 1) {
+    terminateProcessTree(targetPid);
+  }
   appendLogLine(job.logFile, "Cancelled by user.");
 
   const completedAt = nowIso();

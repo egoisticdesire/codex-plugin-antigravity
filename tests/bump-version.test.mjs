@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";

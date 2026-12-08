@@ -1,6 +1,6 @@
 // Modified from openai/codex-plugin-cc for Google Antigravity.
 /**
- * @typedef {Error & { data?: unknown, rpcCode?: number }} ProtocolError
+ * @typedef {Error & { data?: unknown, rpcCode?: number, transport?: string, code?: string }} ProtocolError
  * @typedef {import("./app-server-protocol").AppServerMethod} AppServerMethod
  * @typedef {import("./app-server-protocol").AppServerNotification} AppServerNotification
  * @typedef {import("./app-server-protocol").AppServerNotificationHandler} AppServerNotificationHandler
@@ -14,7 +14,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
+import { clearBrokerSessionIfMatching, ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { terminateProcessTree } from "./process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../plugin.json", import.meta.url);
@@ -336,10 +336,13 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
+    let loadedFromSession = false;
+    const pinnedEnvEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
     if (!options.disableBroker) {
-      brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+      brokerEndpoint = pinnedEnvEndpoint;
       if (!brokerEndpoint && options.reuseExistingBroker) {
         brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
+        loadedFromSession = Boolean(brokerEndpoint);
       }
       if (!brokerEndpoint && !options.reuseExistingBroker) {
         const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
@@ -349,7 +352,25 @@ export class CodexAppServerClient {
     const client = brokerEndpoint
       ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
       : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
-    return client;
+    try {
+      await client.initialize();
+      return client;
+    } catch (error) {
+      if (client.transport === "broker") {
+        const taggedError = /** @type {ProtocolError} */ (error);
+        taggedError.transport = "broker";
+        const isStaleSocketError = taggedError?.code === "ENOENT" || taggedError?.code === "ECONNREFUSED";
+        if (isStaleSocketError && (loadedFromSession || !pinnedEnvEndpoint)) {
+          clearBrokerSessionIfMatching(cwd, brokerEndpoint);
+        }
+        if (options.reuseExistingBroker && isStaleSocketError) {
+          await client.close().catch(() => {});
+          const directClient = new SpawnedCodexAppServerClient(cwd, options);
+          await directClient.initialize();
+          return directClient;
+        }
+      }
+      throw error;
+    }
   }
 }

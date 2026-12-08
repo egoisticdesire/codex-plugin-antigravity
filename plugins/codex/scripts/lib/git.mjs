@@ -196,17 +196,22 @@ function formatSection(title, body) {
 
 function formatUntrackedFile(cwd, relativePath) {
   const absolutePath = path.join(cwd, relativePath);
-  let stat;
+  let lstat;
   try {
-    stat = fs.statSync(absolutePath);
+    lstat = fs.lstatSync(absolutePath);
   } catch {
     return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
   }
-  if (stat.isDirectory()) {
+  if (lstat.isSymbolicLink()) {
+    return fs.existsSync(absolutePath)
+      ? `### ${relativePath}\n(skipped: symlink not followed)`
+      : `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
+  }
+  if (lstat.isDirectory()) {
     return `### ${relativePath}\n(skipped: directory)`;
   }
-  if (stat.size > MAX_UNTRACKED_BYTES) {
-    return `### ${relativePath}\n(skipped: ${stat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit)`;
+  if (lstat.size > MAX_UNTRACKED_BYTES) {
+    return `### ${relativePath}\n(skipped: ${lstat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit)`;
   }
 
   let buffer;

@@ -40,6 +40,7 @@ import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
+import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 
@@ -578,6 +579,16 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     applyTurnNotification(state, message);
   });
 
+  let settlingTurn = true;
+  void client.exitPromise.then(() => {
+    if (!settlingTurn || state.completed) {
+      return;
+    }
+    state.completed = true;
+    clearCompletionTimer(state);
+    state.rejectCompletion(client.exitError ?? new Error("codex app-server connection closed before the turn completed."));
+  });
+
   try {
     const response = await startRequest();
     options.onResponse?.(response, state);
@@ -602,6 +613,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
 
     return await state.completion;
   } finally {
+    settlingTurn = false;
     clearCompletionTimer(state);
     client.setNotificationHandler(previousHandler ?? null);
   }
@@ -615,10 +627,12 @@ async function withAppServer(cwd, fn) {
     await client.close();
     return result;
   } catch (error) {
-    const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
+    const taggedError = /** @type {Error & { transport?: string, rpcCode?: number, code?: string }} */ (error);
+    const brokerRequested =
+      client?.transport === "broker" || taggedError?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
     const shouldRetryDirect =
-      (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) ||
-      (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED"));
+      (brokerRequested && taggedError?.rpcCode === BROKER_BUSY_RPC_CODE) ||
+      (brokerRequested && (taggedError?.code === "ENOENT" || taggedError?.code === "ECONNREFUSED"));
 
     if (client) {
       await client.close().catch(() => {});
@@ -813,7 +827,19 @@ export function getCodexAvailability(cwd) {
 }
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
-  const endpoint = env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
+  const envEndpoint = env?.[BROKER_ENDPOINT_ENV] ?? null;
+  let sessionEndpoint = envEndpoint ? null : loadBrokerSession(cwd)?.endpoint ?? null;
+  if (sessionEndpoint) {
+    try {
+      const target = parseBrokerEndpoint(sessionEndpoint);
+      if (target.kind === "unix" && !fs.existsSync(target.path)) {
+        sessionEndpoint = null;
+      }
+    } catch {
+      sessionEndpoint = null;
+    }
+  }
+  const endpoint = envEndpoint ?? sessionEndpoint;
   if (endpoint) {
     return {
       mode: "shared",

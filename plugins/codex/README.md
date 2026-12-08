@@ -19,4 +19,4 @@ To uninstall, run `agy plugin uninstall codex` or remove it via **Customizations
 - **Skills**: `/codex-setup`, `/codex-review`, `/codex-adversarial-review`, `/codex-rescue`, `/codex-status`, `/codex-result`, `/codex-cancel`, plus internal `codex-cli-runtime`, `codex-result-handling`, and `gpt-5-4-prompting`.
 - **Hooks**: `hooks.json` configures `SessionStart` stale broker cleanup and the optional `Stop` review gate.
 
-See the repository [README](../../README.md), [LICENSE](./LICENSE), and [NOTICE](./NOTICE) for usage and attribution details.
+See the repository [README](https://github.com/egoisticdesire/codex-plugin-ag/blob/main/README.md), [LICENSE](./LICENSE), and [NOTICE](./NOTICE) for usage and attribution details.

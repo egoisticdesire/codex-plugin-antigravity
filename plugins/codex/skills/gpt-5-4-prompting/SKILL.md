@@ -4,6 +4,8 @@ description: Internal guidance for composing Codex and GPT-5.4 prompts for codin
 user-invocable: false
 ---
 
+<!-- Modified from openai/codex-plugin-cc for Google Antigravity. -->
+
 # GPT-5.4 Prompting
 
 Use this skill when `codex-rescue` needs to ask Codex or another GPT-5.4-based workflow for help.

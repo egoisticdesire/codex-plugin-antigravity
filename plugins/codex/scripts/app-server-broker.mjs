@@ -9,6 +9,7 @@ import process from "node:process";
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { clearBrokerSessionIfMatching } from "./lib/broker-lifecycle.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 const DEFAULT_BROKER_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
@@ -60,14 +61,29 @@ function writePidFile(pidFile) {
   fs.writeFileSync(pidFile, `${process.pid}\n`, "utf8");
 }
 
+function unlinkIfExists(filePath) {
+  if (!filePath) {
+    return;
+  }
+  try {
+    fs.unlinkSync(filePath);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (subcommand !== "serve") {
-    throw new Error("Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>]");
+    throw new Error(
+      "Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>] [--log-file <path>] [--idle-timeout-ms <ms>]"
+    );
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint", "idle-timeout-ms"]
+    valueOptions: ["cwd", "pid-file", "log-file", "endpoint", "idle-timeout-ms"]
   });
 
   if (!options.endpoint) {
@@ -78,6 +94,15 @@ async function main() {
   const endpoint = String(options.endpoint);
   const listenTarget = parseBrokerEndpoint(endpoint);
   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
+  const logFile = options["log-file"] ? path.resolve(options["log-file"]) : null;
+  const sessionDir =
+    listenTarget.kind === "unix"
+      ? path.dirname(listenTarget.path)
+      : pidFile
+        ? path.dirname(pidFile)
+        : logFile
+          ? path.dirname(logFile)
+          : null;
   const idleTimeoutMs = resolveBrokerIdleTimeoutMs(options["idle-timeout-ms"]);
   writePidFile(pidFile);
 
@@ -87,6 +112,7 @@ async function main() {
   let activeStreamThreadIds = null;
   let idleTimer = null;
   let shuttingDown = false;
+  let shutdownPromise = null;
   const sockets = new Set();
 
   /** Resets or arms the idle shutdown timer when no active clients remain. */
@@ -144,23 +170,38 @@ async function main() {
     }
   }
 
+  /** Idempotently closes the listening server, underlying app-server client, and broker files. */
   async function shutdown(server) {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
     shuttingDown = true;
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
-    }
-    for (const socket of sockets) {
-      socket.end();
-    }
-    await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-      fs.unlinkSync(listenTarget.path);
-    }
-    if (pidFile && fs.existsSync(pidFile)) {
-      fs.unlinkSync(pidFile);
-    }
+    shutdownPromise = (async () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      const closeServer = new Promise((resolve) => server.close(resolve));
+      for (const socket of sockets) {
+        socket.end();
+      }
+      await closeServer;
+      await appClient.close().catch(() => {});
+      clearBrokerSessionIfMatching(cwd, endpoint);
+      if (listenTarget.kind === "unix") {
+        unlinkIfExists(listenTarget.path);
+      }
+      unlinkIfExists(pidFile);
+      unlinkIfExists(logFile);
+      if (sessionDir && fs.existsSync(sessionDir)) {
+        try {
+          fs.rmdirSync(sessionDir);
+        } catch {
+          // Preserve non-empty directories when caller placed other files there.
+        }
+      }
+    })();
+    return shutdownPromise;
   }
 
   appClient.setNotificationHandler(routeNotification);

@@ -10,6 +10,7 @@ import {
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
+import { interruptAppServerTurn } from "./lib/codex.mjs";
 import {
   cancelJob,
   getResult,
@@ -21,12 +22,15 @@ import {
   runTask
 } from "./lib/companion-service.mjs";
 import { terminateProcessTree } from "./lib/process.mjs";
+import { listJobs } from "./lib/state.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../plugin.json", import.meta.url);
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
 
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+const SUPPORTED_PROTOCOL_VERSIONS = new Set([DEFAULT_PROTOCOL_VERSION, "2024-11-05"]);
+const BROKER_WORKSPACE_TOOLS = new Set(["codex_setup", "codex_review", "codex_adversarial_review", "codex_task"]);
 const SERVER_NAME = "codex-companion";
 const PROGRESS_HEARTBEAT_INTERVAL_MS = 15_000;
 const JSONRPC_PARSE_ERROR = -32700;
@@ -444,23 +448,34 @@ function createMcpProgressSession(progressToken) {
 function startServer() {
   const trackedWorkspaceCwds = new Set();
   const activeCalls = new Set();
+  const inFlightRequests = new Map();
   let stdinEnded = false;
   let shuttingDown = false;
   let lineBuffer = "";
 
   function trackWorkspace(rawCwd) {
-    if (!rawCwd) {
-      return;
-    }
     const resolved = resolveCommandCwd(rawCwd);
     trackedWorkspaceCwds.add(resolved);
     trackedWorkspaceCwds.add(resolveWorkspaceRoot(resolved));
   }
 
   /** Dispatches a single MCP tool invocation and formats its response. */
-  async function executeTool(toolName, args, progressToken) {
-    trackWorkspace(args.cwd);
+  async function executeTool(toolName, args, progressToken, cancellationState = null) {
+    if (BROKER_WORKSPACE_TOOLS.has(toolName)) {
+      trackWorkspace(args.cwd);
+    }
     const progressSession = createMcpProgressSession(progressToken);
+    const forwardProgress = (event) => {
+      if (cancellationState && event && typeof event === "object") {
+        if (event.threadId) {
+          cancellationState.activeTurn.threadId = event.threadId;
+        }
+        if (event.turnId) {
+          cancellationState.activeTurn.turnId = event.turnId;
+        }
+      }
+      progressSession.onProgress?.(event);
+    };
 
     try {
       switch (toolName) {
@@ -484,8 +499,9 @@ function startServer() {
             model: args.model ?? null,
             reviewName: "Review",
             background: Boolean(args.background),
+            inProcess: !args.background,
             sessionId: args.sessionId ?? null,
-            onProgress: progressSession.onProgress,
+            onProgress: forwardProgress,
             logProgressToStderr: false
           });
           return {
@@ -503,8 +519,9 @@ function startServer() {
             focusText: args.focus ?? "",
             reviewName: "Adversarial Review",
             background: Boolean(args.background),
+            inProcess: !args.background,
             sessionId: args.sessionId ?? null,
-            onProgress: progressSession.onProgress,
+            onProgress: forwardProgress,
             logProgressToStderr: false
           });
           return {
@@ -524,8 +541,9 @@ function startServer() {
             resumeLast: Boolean(args.resumeLast),
             fresh: Boolean(args.fresh),
             background: Boolean(args.background),
+            inProcess: !args.background,
             sessionId: args.sessionId ?? null,
-            onProgress: progressSession.onProgress,
+            onProgress: forwardProgress,
             logProgressToStderr: false
           });
           const text = args.background ? result.rendered : formatTaskToolText(result);
@@ -558,6 +576,7 @@ function startServer() {
             all: Boolean(args.all),
             wait: Boolean(args.wait),
             timeoutMs: args.timeoutMs ?? null,
+            signal: cancellationState?.controller.signal ?? null,
             sessionId: args.sessionId ?? null
           });
           return {
@@ -598,9 +617,19 @@ function startServer() {
     }
   }
 
-  /** Gracefully stops active Codex brokers for all workspaces touched during this session. */
+  /** Gracefully stops active Codex brokers for workspaces with no active background jobs. */
   async function shutdownBrokers() {
     for (const cwd of trackedWorkspaceCwds) {
+      let hasActiveJobs = false;
+      try {
+        const workspaceRoot = resolveWorkspaceRoot(cwd);
+        hasActiveJobs = listJobs(workspaceRoot).some((job) => job.status === "queued" || job.status === "running");
+      } catch {
+        hasActiveJobs = false;
+      }
+      if (hasActiveJobs) {
+        continue;
+      }
       const session = loadBrokerSession(cwd);
       if (!session) {
         continue;
@@ -663,6 +692,22 @@ function startServer() {
 
     // Notifications without an id do not expect a response.
     if (!hasId) {
+      if (method === "notifications/cancelled") {
+        const rawRequestId = message.params?.requestId;
+        if (rawRequestId !== undefined && rawRequestId !== null) {
+          const entry = inFlightRequests.get(String(rawRequestId));
+          if (entry && !entry.cancelled) {
+            entry.cancelled = true;
+            entry.controller.abort();
+            if (entry.activeTurn.threadId && entry.activeTurn.turnId && entry.workspaceCwd) {
+              void interruptAppServerTurn(entry.workspaceCwd, {
+                threadId: entry.activeTurn.threadId,
+                turnId: entry.activeTurn.turnId
+              }).catch(() => {});
+            }
+          }
+        }
+      }
       return;
     }
 
@@ -672,8 +717,11 @@ function startServer() {
           typeof message.params?.protocolVersion === "string" && message.params.protocolVersion.trim()
             ? message.params.protocolVersion.trim()
             : DEFAULT_PROTOCOL_VERSION;
+        const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
+          ? requestedVersion
+          : DEFAULT_PROTOCOL_VERSION;
         sendResult(message.id, {
-          protocolVersion: requestedVersion,
+          protocolVersion: negotiatedVersion,
           capabilities: {
             tools: {}
           },
@@ -718,15 +766,35 @@ function startServer() {
           return;
         }
 
+        const requestKey = String(message.id);
+        const cancellationState = {
+          controller: new AbortController(),
+          cancelled: false,
+          workspaceCwd: validatedArgs.cwd ?? process.cwd(),
+          activeTurn: { threadId: null, turnId: null }
+        };
+        inFlightRequests.set(requestKey, cancellationState);
+
         try {
-          const toolResult = await executeTool(tool.name, validatedArgs, params._meta?.progressToken);
-          sendResult(message.id, toolResult);
+          const toolResult = await executeTool(
+            tool.name,
+            validatedArgs,
+            params._meta?.progressToken,
+            cancellationState
+          );
+          if (!cancellationState.cancelled) {
+            sendResult(message.id, toolResult);
+          }
         } catch (error) {
-          const text = error instanceof Error ? error.message : String(error);
-          sendResult(message.id, {
-            content: [{ type: "text", text }],
-            isError: true
-          });
+          if (!cancellationState.cancelled) {
+            const text = error instanceof Error ? error.message : String(error);
+            sendResult(message.id, {
+              content: [{ type: "text", text }],
+              isError: true
+            });
+          }
+        } finally {
+          inFlightRequests.delete(requestKey);
         }
         return;
       }

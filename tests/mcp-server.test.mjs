@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,8 +7,9 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { canConnectLocalSockets, initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { clearBrokerSession, loadBrokerSession, sendBrokerShutdown, teardownBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { listJobs } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MCP_SERVER = path.join(ROOT, "plugins", "codex", "scripts", "mcp-server.mjs");
@@ -24,6 +26,7 @@ function startMcpHarness(env, cwd = ROOT) {
   let nextId = 1;
   const pending = new Map();
   const notifications = [];
+  const rawResponses = [];
   let stderr = "";
 
   const exitPromise = new Promise((resolve) => {
@@ -54,6 +57,7 @@ function startMcpHarness(env, cwd = ROOT) {
       }
       const message = JSON.parse(line);
       if (message.id !== undefined && message.id !== null) {
+        rawResponses.push(message);
         const handler = pending.get(message.id);
         if (handler) {
           pending.delete(message.id);
@@ -91,9 +95,11 @@ function startMcpHarness(env, cwd = ROOT) {
   return {
     child,
     notifications,
+    rawResponses,
     getStderr: () => stderr,
     request,
     notify,
+    sendRaw,
     close
   };
 }
@@ -233,10 +239,30 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
   const stillAlive = await harness.request("ping");
   assert.deepEqual(stillAlive.result, {});
 
+  const badVersionInit = await harness.request("initialize", {
+    protocolVersion: "2099-01-01",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" }
+  });
+  assert.equal(badVersionInit.result.protocolVersion, "2025-03-26");
+
   // Closing stdin should shut down the broker and exit the MCP server cleanly with code 0.
+  const socketsAllowed = await canConnectLocalSockets();
+  await t.test("shared workspace broker is active before stdin closes", (sub) => {
+    if (!socketsAllowed) {
+      sub.skip("local Unix socket connect blocked by sandbox (EPERM)");
+      return;
+    }
+    assert.notEqual(loadBrokerSession(repo), null);
+  });
   const exit = await harness.close();
   assert.equal(exit.code, 0, harness.getStderr());
   assert.equal(loadBrokerSession(repo), null);
+
+  // Foreground MCP tasks must record executionMode "in-process" with pid: null so cancel cannot kill the host server.
+  const trackedTask = listJobs(repo).find((job) => job.jobClass === "task");
+  assert.equal(trackedTask?.executionMode, "in-process");
+  assert.equal(trackedTask?.pid, null);
 });
 
 test("mcp-server handles background review and concurrent codex_status/codex_cancel during slow task", async (t) => {
@@ -294,7 +320,19 @@ test("mcp-server handles background review and concurrent codex_status/codex_can
   const slowJobId = slowBgTask.result.content[0].text.match(/(task-[a-z0-9-]+)/)?.[1];
   assert.ok(slowJobId);
 
-  // Wait for the task to enter queued or running state while verifying concurrent ping and status calls.
+  // Wait for the task to enter queued or running state while verifying concurrent ping, notifications/cancelled, and status calls.
+  harness.sendRaw({
+    jsonrpc: "2.0",
+    id: 777,
+    method: "tools/call",
+    params: {
+      name: "codex_status",
+      arguments: { cwd: repo, jobId: slowJobId, wait: true, timeoutMs: 10000 }
+    }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  harness.notify("notifications/cancelled", { requestId: 777 });
+
   const [statusDuring, pingDuring] = await Promise.all([
     harness.request("tools/call", {
       name: "codex_status",
@@ -304,14 +342,41 @@ test("mcp-server handles background review and concurrent codex_status/codex_can
   ]);
   assert.equal(statusDuring.result.isError, false);
   assert.deepEqual(pingDuring.result, {});
+  assert.equal(
+    harness.rawResponses.some((entry) => entry.id === 777),
+    false
+  );
 
-  const cancelled = await harness.request("tools/call", {
-    name: "codex_cancel",
-    arguments: { cwd: repo, jobId: slowJobId }
+  // Closing MCP stdin while a detached background job is still active must preserve the shared workspace broker.
+  const closeWhileActive = await harness.close();
+  assert.equal(closeWhileActive.code, 0, harness.getStderr());
+  const socketsAllowed = await canConnectLocalSockets();
+  await t.test("shared workspace broker remains active while detached background job runs", (sub) => {
+    if (!socketsAllowed) {
+      sub.skip("local Unix socket connect blocked by sandbox (EPERM)");
+      return;
+    }
+    assert.notEqual(loadBrokerSession(repo), null);
   });
-  assert.equal(cancelled.result.isError, false);
-  assert.match(cancelled.result.content[0].text, /Cancelled/);
+  assert.equal(
+    harness.rawResponses.some((entry) => entry.id === 777),
+    false
+  );
 
-  const exit = await harness.close();
-  assert.equal(exit.code, 0, harness.getStderr());
+  const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
+  const cancelled = run("node", [SCRIPT, "cancel", slowJobId, "--cwd", repo, "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(cancelled.status, 0, cancelled.stderr);
+  assert.equal(JSON.parse(cancelled.stdout).status, "cancelled");
+
+  const broker = loadBrokerSession(repo);
+  if (broker) {
+    if (broker.endpoint) {
+      await sendBrokerShutdown(broker.endpoint).catch(() => {});
+    }
+    teardownBrokerSession(broker);
+    clearBrokerSession(repo);
+  }
 });
