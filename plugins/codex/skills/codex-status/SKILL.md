@@ -13,7 +13,7 @@ Inspect running and recent Codex companion jobs (`[job-id] [--wait] [--timeout-m
 2. Call `call_mcp_tool`:
    - `ServerName`: `"codex_companion"`
    - `ToolName`: `"codex_status"`
-   - `Arguments`: `{ cwd, jobId, all, wait, timeoutMs }` (omit unset optional fields).
+   - `Arguments`: `{ cwd, jobId, all, wait, timeoutMs, sessionId }` (omit unset optional fields). When no job ID is specified, pass `sessionId` if known to scope job selection to the current conversation.
 3. Output rules:
    - If no `jobId` was passed, present the returned status report cleanly (keeping the Markdown job table and summary fields intact).
    - If a `jobId` was passed, present the full command output without summarizing or condensing it.

@@ -11,12 +11,14 @@ import { pathToFileURL } from "node:url";
 import { makeTempDir } from "./helpers.mjs";
 import {
   readJobFile,
+  releaseLockFile,
   resolveJobFile,
   resolveJobLogFile,
   resolveJobsDir,
   resolveStateDir,
   resolveStateFile,
   saveState,
+  tryAcquireLockOnce,
   writeJobFile
 } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -259,4 +261,62 @@ test("concurrent cross-process updateState preserves both job records and job fi
     assert.equal(readJobFile(resolveJobFile(workspace, `proc-b-${i}`)).status, "running");
   }
   assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), ".state.lock")), false);
+});
+
+test("pruneJobs retains active jobs beyond the 50-record terminal history limit", () => {
+  const workspace = makeTempDir();
+  const activeJob = {
+    id: "job-active-oldest",
+    status: "running",
+    updatedAt: "2025-01-01T00:00:00.000Z"
+  };
+  const completedJobs = Array.from({ length: 55 }, (_, index) => ({
+    id: `job-done-${index}`,
+    status: "completed",
+    updatedAt: new Date(Date.UTC(2026, 0, 1, 0, index, 0)).toISOString()
+  }));
+
+  const saved = saveState(workspace, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [activeJob, ...completedJobs]
+  });
+
+  assert.equal(saved.jobs.some((job) => job.id === "job-active-oldest"), true);
+  assert.equal(saved.jobs.filter((job) => job.status === "completed").length, 50);
+});
+
+test("saveState never unlinks external logFile paths and tryAcquireLockOnce respects lock tokens", () => {
+  const workspace = makeTempDir();
+  const outsideDir = makeTempDir();
+  const outsideFile = path.join(outsideDir, "victim.log");
+  fs.writeFileSync(outsideFile, "keep me\n", "utf8");
+
+  const staleOrDrop = {
+    id: "job-drop-external",
+    status: "completed",
+    logFile: outsideFile,
+    updatedAt: "2025-01-01T00:00:00.000Z"
+  };
+  const replacements = Array.from({ length: 50 }, (_, index) => ({
+    id: `job-keep-${index}`,
+    status: "completed",
+    updatedAt: new Date(Date.UTC(2026, 0, 2, 0, index, 0)).toISOString()
+  }));
+
+  saveState(workspace, { version: 1, config: { stopReviewGate: false }, jobs: [staleOrDrop] });
+  saveState(workspace, { version: 1, config: { stopReviewGate: false }, jobs: replacements });
+  assert.equal(fs.existsSync(outsideFile), true);
+
+  const lockPath = path.join(resolveStateDir(workspace), ".unit.lock");
+  const lock1 = tryAcquireLockOnce(lockPath);
+  assert.equal(lock1.acquired, true);
+  const lock2 = tryAcquireLockOnce(lockPath);
+  assert.equal(lock2.acquired, false);
+  assert.equal(lock2.retryImmediately, false);
+  assert.equal(fs.existsSync(lockPath), true);
+  releaseLockFile(lockPath, "wrong-token");
+  assert.equal(fs.existsSync(lockPath), true);
+  releaseLockFile(lockPath, lock1.token);
+  assert.equal(fs.existsSync(lockPath), false);
 });

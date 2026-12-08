@@ -8,6 +8,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { getCodexAvailability } from "./lib/codex.mjs";
+import { reconcileStaleJobs } from "./lib/companion-service.mjs";
 import { sortJobsNewestFirst } from "./lib/job-control.mjs";
 import { interpolateTemplate, loadPromptTemplate } from "./lib/prompts.mjs";
 import { getConfig, listJobs } from "./lib/state.mjs";
@@ -147,6 +148,9 @@ function extractLastAssistantMessage(input = {}) {
 
   try {
     const stats = fs.statSync(transcriptPath);
+    if (!stats.isFile()) {
+      return "";
+    }
     const startOffset = Math.max(0, stats.size - TRANSCRIPT_TAIL_LIMIT_BYTES);
     const fd = fs.openSync(transcriptPath, "r");
     let rawTail = "";
@@ -224,7 +228,7 @@ function parseStopReviewOutput(rawOutput) {
     return { ok: true, reason: null };
   }
   if (firstLine.startsWith("BLOCK:")) {
-    const reason = firstLine.slice("BLOCK:".length).trim() || text;
+    const reason = text.slice("BLOCK:".length).trim() || text;
     return {
       ok: false,
       reason: `Codex stop-time review found issues that still need fixes before ending the session: ${reason}`
@@ -239,7 +243,15 @@ function parseStopReviewOutput(rawOutput) {
 }
 
 /** Runs the synchronous Codex review task before allowing the agent turn to stop. */
-function runStopReview(cwd, input = {}) {
+function runStopReview(cwd, input = {}, timeoutMs = STOP_REVIEW_TIMEOUT_MS) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return {
+      ok: false,
+      reason:
+        "The Codex review gate timed out during the stop hook. Run /codex-review --wait manually or bypass the gate."
+    };
+  }
+
   const scriptPath = path.join(SCRIPT_DIR, "codex-companion.mjs");
   const prompt = buildStopReviewPrompt(input);
   const sessionId = resolveHookSessionId(input);
@@ -252,14 +264,14 @@ function runStopReview(cwd, input = {}) {
     env: childEnv,
     input: prompt,
     encoding: "utf8",
-    timeout: STOP_REVIEW_TIMEOUT_MS
+    timeout: timeoutMs
   });
 
   if (result.error?.code === "ETIMEDOUT") {
     return {
       ok: false,
       reason:
-        "The stop-time Codex review task timed out after 14 minutes. Run /codex-review --wait manually or bypass the gate."
+        "The Codex review gate timed out during the stop hook. Run /codex-review --wait manually or bypass the gate."
     };
   }
 
@@ -303,12 +315,14 @@ function shouldSkipStopReview(input = {}) {
 
 /** Entrypoint for the Antigravity Stop review gate hook. */
 function main() {
+  const hookDeadlineMs = Date.now() + STOP_REVIEW_TIMEOUT_MS;
   const input = readHookInput();
   const workspaces = collectHookWorkspaces(input);
   const runningNotes = [];
   const enabledWorkspaces = [];
 
   for (const workspace of workspaces) {
+    reconcileStaleJobs(workspace.workspaceRoot);
     const config = getConfig(workspace.workspaceRoot);
     const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspace.workspaceRoot), input));
     const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
@@ -337,7 +351,7 @@ function main() {
       continue;
     }
 
-    const review = runStopReview(workspace.cwd, input);
+    const review = runStopReview(workspace.cwd, input, hookDeadlineMs - Date.now());
     if (!review.ok) {
       emitOutput({
         decision: "continue",

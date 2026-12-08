@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -7,7 +8,17 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { terminateProcessTree } from "./process.mjs";
-import { resolveStateDir, writeJsonAtomic } from "./state.mjs";
+import {
+  assertSafeExistingDir,
+  assertSafeExistingFile,
+  ensurePrivateDir,
+  isContainedPathInDir,
+  releaseLockFile,
+  resolveStateDir,
+  resolveStateRoot,
+  tryAcquireLockOnce,
+  writeJsonAtomic
+} from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
@@ -17,7 +28,7 @@ const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const UNIX_SOCKET_PATH_SAFE_MAX_BYTES = 96;
 const BROKER_LOCK_TIMEOUT_MS = 4000;
-const BROKER_LOCK_STALE_MS = 10000;
+const BROKER_LOCK_STALE_MS = 3000;
 const BROKER_LOCK_BACKOFF_MS = 25;
 const inProcessBrokerQueues = new Map();
 
@@ -34,37 +45,11 @@ function unlinkIfExists(filePath) {
   }
 }
 
-function isProcessMissing(pid) {
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return error?.code === "ESRCH";
-  }
-}
-
-function isStaleBrokerLock(lockPath) {
-  try {
-    const stats = fs.statSync(lockPath);
-    if (Date.now() - stats.mtimeMs > BROKER_LOCK_STALE_MS) {
-      return true;
-    }
-    const content = fs.readFileSync(lockPath, "utf8").trim();
-    if (!content) {
-      return false;
-    }
-    const ownerPid = Number.parseInt(content, 10);
-    return Number.isInteger(ownerPid) && ownerPid > 1 && ownerPid !== process.pid && isProcessMissing(ownerPid);
-  } catch (error) {
-    return error?.code === "ENOENT";
-  }
-}
-
 /** Creates an isolated directory for broker IPC files, falling back to /tmp when os.tmpdir() risks sun_path overflow. */
 export function createBrokerSessionDir(prefix = "cxc-") {
   let baseDir = os.tmpdir();
   if (process.platform !== "win32") {
-    const sampleSocketLength = path.join(baseDir, `${prefix}XXXXXX`, "broker.sock").length;
+    const sampleSocketLength = Buffer.byteLength(path.join(baseDir, `${prefix}XXXXXX`, "broker.sock"), "utf8");
     if (sampleSocketLength > UNIX_SOCKET_PATH_SAFE_MAX_BYTES) {
       try {
         fs.accessSync("/tmp", fs.constants.W_OK);
@@ -96,26 +81,50 @@ function connectToEndpoint(endpoint) {
 export async function probeBrokerEndpoint(endpoint, timeoutMs = 2000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    const remainingMs = Math.max(10, timeoutMs - (Date.now() - start));
     /** @type {"ready" | "permission-denied" | "retry"} */
     const status = await new Promise((resolve) => {
       const socket = connectToEndpoint(endpoint);
+      let settled = false;
+      /** @type {ReturnType<typeof setTimeout> | null} */
+      let timer = null;
+      const finish = (outcome) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(outcome);
+      };
+      timer = setTimeout(() => {
+        socket.destroy();
+        finish("retry");
+      }, remainingMs);
+      timer.unref?.();
       socket.on("connect", () => {
         socket.end();
-        resolve("ready");
+        finish("ready");
       });
       socket.on("error", (error) => {
         const code = error && "code" in error ? error.code : null;
         if (code === "EPERM" || code === "EACCES") {
-          resolve("permission-denied");
+          finish("permission-denied");
           return;
         }
-        resolve("retry");
+        finish("retry");
       });
     });
     if (status === "ready" || status === "permission-denied") {
       return status;
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const pauseMs = Math.min(50, Math.max(0, timeoutMs - (Date.now() - start)));
+    if (pauseMs <= 0) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pauseMs));
   }
   return "unreachable";
 }
@@ -160,19 +169,24 @@ export async function sendBrokerShutdown(endpoint, timeoutMs = 1500) {
 
 export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
   const logFd = fs.openSync(logFile, "a", PRIVATE_FILE_MODE);
-  const args = [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile];
-  if (logFile) {
-    args.push("--log-file", logFile);
+  try {
+    const args = [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile];
+    if (logFile) {
+      args.push("--log-file", logFile);
+    }
+    const child = spawn(process.execPath, args, {
+      cwd,
+      env,
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      windowsHide: true
+    });
+    child.on("error", () => {});
+    child.unref();
+    return child;
+  } finally {
+    fs.closeSync(logFd);
   }
-  const child = spawn(process.execPath, args, {
-    cwd,
-    env,
-    detached: true,
-    stdio: ["ignore", logFd, logFd]
-  });
-  child.unref();
-  fs.closeSync(logFd);
-  return child;
 }
 
 function resolveBrokerStateFile(cwd) {
@@ -180,21 +194,30 @@ function resolveBrokerStateFile(cwd) {
 }
 
 export function loadBrokerSession(cwd) {
+  assertSafeExistingDir(resolveStateRoot());
+  assertSafeExistingDir(resolveStateDir(cwd));
   const stateFile = resolveBrokerStateFile(cwd);
-  if (!fs.existsSync(stateFile)) {
+  if (!assertSafeExistingFile(stateFile)) {
     return null;
   }
 
   try {
-    return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    if (!parsed || typeof parsed !== "object") {
+      return null;
+    }
+    if (parsed.endpoint) {
+      parseBrokerEndpoint(parsed.endpoint);
+    }
+    return parsed;
   } catch {
     return null;
   }
 }
 
 export function saveBrokerSession(cwd, session) {
-  const stateDir = resolveStateDir(cwd);
-  fs.mkdirSync(stateDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  ensurePrivateDir(resolveStateRoot());
+  ensurePrivateDir(resolveStateDir(cwd));
   writeJsonAtomic(resolveBrokerStateFile(cwd), session);
 }
 
@@ -213,7 +236,9 @@ export function clearBrokerSessionIfMatching(cwd, endpoint) {
   }
 }
 
-async function withBrokerStartLock(cwd, fn) {
+/** Runs an asynchronous broker lifecycle operation under an in-process and cross-process lock. */
+export async function withBrokerLock(cwd, fn) {
+  const stateRoot = resolveStateRoot();
   const stateDir = resolveStateDir(cwd);
   const previousQueue = inProcessBrokerQueues.get(stateDir) ?? Promise.resolve();
   let releaseQueue = () => {};
@@ -225,56 +250,40 @@ async function withBrokerStartLock(cwd, fn) {
   inProcessBrokerQueues.set(stateDir, currentQueue);
   await previousQueue;
 
-  fs.mkdirSync(stateDir, { recursive: true, mode: PRIVATE_DIR_MODE });
-  const lockPath = path.join(stateDir, BROKER_LOCK_FILE);
-  const deadline = Date.now() + BROKER_LOCK_TIMEOUT_MS;
-
+  let lockPath = null;
+  let lockToken = null;
   try {
+    ensurePrivateDir(stateRoot);
+    ensurePrivateDir(stateDir);
+    lockPath = path.join(stateDir, BROKER_LOCK_FILE);
+    const deadline = Date.now() + BROKER_LOCK_TIMEOUT_MS;
+
     while (true) {
-      try {
-        const fd = fs.openSync(lockPath, "wx", PRIVATE_FILE_MODE);
-        try {
-          fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
-        } finally {
-          fs.closeSync(fd);
-        }
+      const attempt = tryAcquireLockOnce(lockPath, BROKER_LOCK_STALE_MS);
+      if (attempt.acquired) {
+        lockToken = attempt.token;
         break;
-      } catch (error) {
-        if (error?.code !== "EEXIST") {
-          throw error;
-        }
-        if (isStaleBrokerLock(lockPath)) {
-          unlinkIfExists(lockPath);
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          throw new Error(`Timed out waiting for broker startup lock: ${lockPath}`);
-        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for broker startup lock: ${lockPath}`);
+      }
+      if (!attempt.retryImmediately) {
         await new Promise((resolve) => setTimeout(resolve, BROKER_LOCK_BACKOFF_MS));
       }
     }
 
-    try {
-      return await fn();
-    } finally {
-      unlinkIfExists(lockPath);
-    }
+    return await fn();
   } finally {
-    if (inProcessBrokerQueues.get(stateDir) === currentQueue) {
-      inProcessBrokerQueues.delete(stateDir);
+    try {
+      if (lockPath && lockToken) {
+        releaseLockFile(lockPath, lockToken);
+      }
+    } finally {
+      if (inProcessBrokerQueues.get(stateDir) === currentQueue) {
+        inProcessBrokerQueues.delete(stateDir);
+      }
+      releaseQueue();
     }
-    releaseQueue();
-  }
-}
-
-async function isBrokerEndpointReady(endpoint) {
-  if (!endpoint) {
-    return false;
-  }
-  try {
-    return await waitForBrokerEndpoint(endpoint, 150);
-  } catch {
-    return false;
   }
 }
 
@@ -291,14 +300,20 @@ function pidMatchesActiveBrokerFile(pidFile, pid) {
 }
 
 export async function ensureBrokerSession(cwd, options = {}) {
-  return withBrokerStartLock(cwd, async () => {
+  return withBrokerLock(cwd, async () => {
     const killProcess = options.killProcess ?? terminateProcessTree;
     const existing = loadBrokerSession(cwd);
-    if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
-      return existing;
-    }
-
     if (existing) {
+      const probeStatus = existing.endpoint
+        ? await probeBrokerEndpoint(existing.endpoint, 150).catch(() => "unreachable")
+        : "unreachable";
+      if (probeStatus === "ready") {
+        return existing;
+      }
+      if (probeStatus === "permission-denied") {
+        return null;
+      }
+
       teardownBrokerSession({
         endpoint: existing.endpoint ?? null,
         pidFile: existing.pidFile ?? null,
@@ -307,7 +322,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
         pid: existing.pid ?? null,
         killProcess
       });
-      clearBrokerSession(cwd);
+      clearBrokerSessionIfMatching(cwd, existing.endpoint);
     }
 
     const sessionDir = createBrokerSessionDir();
@@ -354,6 +369,22 @@ export async function ensureBrokerSession(cwd, options = {}) {
   });
 }
 
+function resolveVerifiedSessionDir(sessionDir, pidFile, logFile, unixSocketPath) {
+  const candidate =
+    sessionDir ??
+    (pidFile ? path.dirname(pidFile) : null) ??
+    (logFile ? path.dirname(logFile) : null) ??
+    (unixSocketPath ? path.dirname(unixSocketPath) : null);
+  if (!candidate || typeof candidate !== "string") {
+    return null;
+  }
+  try {
+    return assertSafeExistingDir(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
 export function teardownBrokerSession({
   endpoint = null,
   pidFile,
@@ -363,7 +394,28 @@ export function teardownBrokerSession({
   killProcess = null,
   forceKill = false
 }) {
-  if (Number.isInteger(pid) && pid > 1 && killProcess && (forceKill || pidMatchesActiveBrokerFile(pidFile, pid))) {
+  let unixTargetPath = null;
+  if (endpoint) {
+    try {
+      const target = parseBrokerEndpoint(endpoint);
+      if (target.kind === "unix") {
+        unixTargetPath = target.path;
+      }
+    } catch {
+      // Ignore malformed endpoints during teardown.
+    }
+  }
+
+  const verifiedDir = resolveVerifiedSessionDir(sessionDir, pidFile, logFile, unixTargetPath);
+  const safePidFile = verifiedDir && pidFile && isContainedPathInDir(verifiedDir, pidFile) ? pidFile : null;
+  const safeLogFile = verifiedDir && logFile && isContainedPathInDir(verifiedDir, logFile) ? logFile : null;
+  const safeSocketPath =
+    verifiedDir && unixTargetPath && isContainedPathInDir(verifiedDir, unixTargetPath, { allowSocket: true })
+      ? unixTargetPath
+      : null;
+
+  const allowKill = forceKill || (safePidFile ? pidMatchesActiveBrokerFile(safePidFile, pid) : !pidFile);
+  if (Number.isInteger(pid) && pid > 1 && killProcess && allowKill) {
     try {
       killProcess(pid);
     } catch {
@@ -371,24 +423,13 @@ export function teardownBrokerSession({
     }
   }
 
-  unlinkIfExists(pidFile);
-  unlinkIfExists(logFile);
+  unlinkIfExists(safePidFile);
+  unlinkIfExists(safeLogFile);
+  unlinkIfExists(safeSocketPath);
 
-  if (endpoint) {
+  if (verifiedDir) {
     try {
-      const target = parseBrokerEndpoint(endpoint);
-      if (target.kind === "unix") {
-        unlinkIfExists(target.path);
-      }
-    } catch {
-      // Ignore malformed or already-removed broker endpoints during teardown.
-    }
-  }
-
-  const resolvedSessionDir = sessionDir ?? (pidFile ? path.dirname(pidFile) : logFile ? path.dirname(logFile) : null);
-  if (resolvedSessionDir && fs.existsSync(resolvedSessionDir)) {
-    try {
-      fs.rmdirSync(resolvedSessionDir);
+      fs.rmdirSync(verifiedDir);
     } catch {
       // Ignore non-empty or missing directories.
     }

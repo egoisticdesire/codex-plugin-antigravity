@@ -390,15 +390,36 @@ export function renderJobStatusReport(job) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+/** Formats the trailing metadata block for stored task and review job results. */
+function appendStoredJobMetadata(output, job, storedJob) {
+  const normalized = output.endsWith("\n") ? output : `${output}\n`;
+  const threadId = storedJob?.threadId ?? job.threadId ?? null;
+  const isResumable = job.resumable !== false && storedJob?.resumable !== false && job.jobClass !== "review";
+  const touchedFiles = Array.isArray(storedJob?.result?.touchedFiles) ? storedJob.result.touchedFiles : [];
+  const footer = [];
+
+  if (threadId) {
+    footer.push(`Codex session ID: ${threadId}`);
+    if (isResumable) {
+      footer.push(`Resume in Codex: codex resume ${threadId}`);
+    }
+  }
+  if (touchedFiles.length > 0) {
+    footer.push(`Touched files: ${touchedFiles.join(", ")}`);
+  }
+
+  if (footer.length === 0) {
+    return normalized;
+  }
+  return `${normalized}\n${footer.join("\n")}\n`;
+}
+
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
+  const isResumable = job.resumable !== false && storedJob?.resumable !== false && job.jobClass !== "review";
   const resumeCommand = threadId ? `codex resume ${threadId}` : null;
   if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return appendStoredJobMetadata(storedJob.rendered, job, storedJob);
   }
 
   const rawOutput =
@@ -406,19 +427,11 @@ export function renderStoredJobResult(job, storedJob) {
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
   if (rawOutput) {
-    const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return appendStoredJobMetadata(rawOutput, job, storedJob);
   }
 
   if (storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return appendStoredJobMetadata(storedJob.rendered, job, storedJob);
   }
 
   const lines = [
@@ -430,7 +443,14 @@ export function renderStoredJobResult(job, storedJob) {
 
   if (threadId) {
     lines.push(`Codex session ID: ${threadId}`);
-    lines.push(`Resume in Codex: ${resumeCommand}`);
+    if (isResumable) {
+      lines.push(`Resume in Codex: ${resumeCommand}`);
+    }
+  }
+
+  const touchedFiles = Array.isArray(storedJob?.result?.touchedFiles) ? storedJob.result.touchedFiles : [];
+  if (touchedFiles.length > 0) {
+    lines.push(`Touched files: ${touchedFiles.join(", ")}`);
   }
 
   if (job.summary) {

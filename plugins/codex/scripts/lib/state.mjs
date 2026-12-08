@@ -16,7 +16,8 @@ const MAX_JOBS = 50;
 const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const LOCK_TIMEOUT_MS = 5000;
-const LOCK_STALE_MS = 10000;
+const LOCK_STALE_MS = 4000;
+const EMPTY_LOCK_STALE_MS = 500;
 const LOCK_BACKOFF_MS = 10;
 const JOB_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const LOCK_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
@@ -39,8 +40,18 @@ export function resolvePluginDataDir(env = process.env) {
   return null;
 }
 
+/** Resolves the shared root folder holding per-workspace Codex state directories. */
+export function resolveStateRoot(env = process.env) {
+  const pluginDataDir = resolvePluginDataDir(env);
+  return pluginDataDir ? path.join(pluginDataDir, "state") : resolveFallbackStateRoot();
+}
+
 function nowIso() {
   return new Date().toISOString();
+}
+
+function isActiveJob(job) {
+  return job?.status === "queued" || job?.status === "running";
 }
 
 function defaultState() {
@@ -51,6 +62,78 @@ function defaultState() {
     },
     jobs: []
   };
+}
+
+/** Verifies that an existing directory is non-symlink, owned by the current UID, and private on Unix. */
+export function assertSafeDirectory(dirPath) {
+  const stats = fs.lstatSync(dirPath);
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Refusing to use symlinked Codex directory: ${dirPath}`);
+  }
+  if (!stats.isDirectory()) {
+    throw new Error(`Expected directory for Codex state: ${dirPath}`);
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && stats.uid !== process.getuid()) {
+      throw new Error(`Refusing to use Codex directory owned by another user: ${dirPath}`);
+    }
+    if ((stats.mode & 0o077) !== 0) {
+      fs.chmodSync(dirPath, PRIVATE_DIR_MODE);
+    }
+  }
+  return stats;
+}
+
+/** Verifies directory safety when present, returning null if the directory does not exist. */
+export function assertSafeExistingDir(dirPath) {
+  try {
+    return assertSafeDirectory(dirPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/** Verifies that an existing file is a regular non-symlink file owned by the current UID. */
+export function assertSafeExistingFile(filePath) {
+  let stats;
+  try {
+    stats = fs.lstatSync(filePath);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error(`Refusing to use non-regular Codex state file: ${filePath}`);
+  }
+  if (process.platform !== "win32" && typeof process.getuid === "function" && stats.uid !== process.getuid()) {
+    throw new Error(`Refusing to use Codex state file owned by another user: ${filePath}`);
+  }
+  return stats;
+}
+
+/** Creates a private non-symlink directory owned by the current user. */
+export function ensurePrivateDir(dirPath) {
+  const existing = assertSafeExistingDir(dirPath);
+  if (existing) {
+    return existing;
+  }
+  const parentDir = path.dirname(dirPath);
+  if (parentDir && parentDir !== dirPath && !fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  }
+  try {
+    fs.mkdirSync(dirPath, { recursive: false, mode: PRIVATE_DIR_MODE });
+  } catch (error) {
+    if (error?.code !== "EEXIST") {
+      throw error;
+    }
+  }
+  return assertSafeDirectory(dirPath);
 }
 
 export function resolveStateDir(cwd) {
@@ -65,8 +148,7 @@ export function resolveStateDir(cwd) {
   const slugSource = path.basename(workspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  const pluginDataDir = resolvePluginDataDir();
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : resolveFallbackStateRoot();
+  const stateRoot = resolveStateRoot();
   return path.join(stateRoot, `${slug}-${hash}`);
 }
 
@@ -87,13 +169,17 @@ export function resolveJobsDir(cwd) {
 }
 
 export function ensureStateDir(cwd) {
-  fs.mkdirSync(resolveStateDir(cwd), { recursive: true, mode: PRIVATE_DIR_MODE });
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true, mode: PRIVATE_DIR_MODE });
+  ensurePrivateDir(resolveStateRoot());
+  ensurePrivateDir(resolveStateDir(cwd));
+  ensurePrivateDir(resolveJobsDir(cwd));
 }
 
 export function loadState(cwd) {
+  assertSafeExistingDir(resolveStateRoot());
+  assertSafeExistingDir(resolveStateDir(cwd));
   const stateFile = resolveStateFile(cwd);
-  if (!fs.existsSync(stateFile)) {
+  const fileStats = assertSafeExistingFile(stateFile);
+  if (!fileStats) {
     return defaultState();
   }
 
@@ -114,9 +200,59 @@ export function loadState(cwd) {
 }
 
 function pruneJobs(jobs) {
-  return [...jobs]
-    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
-    .slice(0, MAX_JOBS);
+  const sorted = [...jobs].sort((left, right) =>
+    String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? ""))
+  );
+  const active = [];
+  const terminal = [];
+  for (const job of sorted) {
+    if (isActiveJob(job)) {
+      active.push(job);
+    } else {
+      terminal.push(job);
+    }
+  }
+  return [...active, ...terminal.slice(0, MAX_JOBS)].sort((left, right) =>
+    String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? ""))
+  );
+}
+
+function canonicalizePath(targetPath) {
+  try {
+    return fs.realpathSync.native(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+/** Checks that a path points to a non-symlink file (or socket when allowed) inside the given directory. */
+export function isContainedPathInDir(baseDir, candidatePath, options = {}) {
+  if (!candidatePath || typeof candidatePath !== "string") {
+    return false;
+  }
+  let stats;
+  try {
+    stats = fs.lstatSync(candidatePath);
+  } catch {
+    return false;
+  }
+  const allowSocket = Boolean(options.allowSocket);
+  if (stats.isSymbolicLink() || (!stats.isFile() && !(allowSocket && stats.isSocket()))) {
+    return false;
+  }
+  if (process.platform !== "win32" && typeof process.getuid === "function" && stats.uid !== process.getuid()) {
+    return false;
+  }
+  const resolvedBase = canonicalizePath(baseDir);
+  const resolvedParent = canonicalizePath(path.dirname(candidatePath));
+  const resolvedCandidate = path.join(resolvedParent, path.basename(candidatePath));
+  const rel = path.relative(resolvedBase, resolvedCandidate);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/** Checks that a file path points to a non-symlink regular file contained inside the given directory. */
+export function isContainedRegularFile(baseDir, candidatePath) {
+  return isContainedPathInDir(baseDir, candidatePath);
 }
 
 function removeFileIfExists(filePath) {
@@ -142,21 +278,147 @@ function isProcessMissing(pid) {
   }
 }
 
-/** Determines whether an existing lockfile belongs to a dead or timed-out holder. */
-function isStaleLockFile(lockPath) {
+function createLockToken() {
+  const hr = typeof process.hrtime?.bigint === "function" ? process.hrtime.bigint().toString(36) : String(Date.now());
+  return `${process.pid}:${hr}:${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Inspects an existing lockfile without treating ENOENT under contention as a stale lock to delete. */
+function inspectLockFile(lockPath, staleMs = LOCK_STALE_MS) {
+  let stats;
   try {
-    const stats = fs.statSync(lockPath);
-    if (Date.now() - stats.mtimeMs > LOCK_STALE_MS) {
-      return true;
-    }
-    const content = fs.readFileSync(lockPath, "utf8").trim();
-    if (!content) {
-      return false;
-    }
-    const ownerPid = Number.parseInt(content, 10);
-    return Number.isInteger(ownerPid) && ownerPid > 1 && ownerPid !== process.pid && isProcessMissing(ownerPid);
+    stats = fs.lstatSync(lockPath);
   } catch (error) {
-    return error?.code === "ENOENT";
+    if (error?.code === "ENOENT") {
+      return { status: "gone" };
+    }
+    throw error;
+  }
+
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    return { status: "stale", dev: stats.dev, ino: stats.ino, content: null };
+  }
+
+  let rawContent;
+  try {
+    rawContent = fs.readFileSync(lockPath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return { status: "gone" };
+    }
+    throw error;
+  }
+
+  const content = rawContent.trim();
+  const ageMs = Math.max(0, Date.now() - stats.mtimeMs);
+  if (!content) {
+    return ageMs > EMPTY_LOCK_STALE_MS
+      ? { status: "stale", dev: stats.dev, ino: stats.ino, content: "" }
+      : { status: "held" };
+  }
+
+  if (ageMs > staleMs) {
+    return { status: "stale", dev: stats.dev, ino: stats.ino, content };
+  }
+
+  const ownerPid = Number.parseInt(content.split(":")[0], 10);
+  if (Number.isInteger(ownerPid) && ownerPid > 1 && ownerPid !== process.pid && isProcessMissing(ownerPid)) {
+    return { status: "stale", dev: stats.dev, ino: stats.ino, content };
+  }
+
+  return { status: "held" };
+}
+
+function reclaimStaleLock(lockPath, snapshot) {
+  let currentStats;
+  try {
+    currentStats = fs.lstatSync(lockPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+
+  if (currentStats.dev !== snapshot.dev || currentStats.ino !== snapshot.ino) {
+    return;
+  }
+
+  const tombstone = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    fs.renameSync(lockPath, tombstone);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+
+  try {
+    if (snapshot.content !== null) {
+      const movedContent = fs.readFileSync(tombstone, "utf8").trim();
+      if (movedContent !== snapshot.content && !fs.existsSync(lockPath)) {
+        try {
+          fs.renameSync(tombstone, lockPath);
+          return;
+        } catch {
+          // Discard tombstone if another lock holder already raced ahead.
+        }
+      }
+    }
+  } catch {
+    // Ignore read failures before unlinking tombstone.
+  } finally {
+    removeFileIfExists(tombstone);
+  }
+}
+
+/** Attempts one exclusive lock acquisition, atomically reclaiming a verified stale lock when found. */
+export function tryAcquireLockOnce(lockPath, staleMs = LOCK_STALE_MS) {
+  const token = createLockToken();
+  try {
+    const fd = fs.openSync(lockPath, "wx", PRIVATE_FILE_MODE);
+    try {
+      fs.writeFileSync(fd, `${token}\n`, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { acquired: true, token };
+  } catch (error) {
+    if (error?.code !== "EEXIST") {
+      throw error;
+    }
+    const inspected = inspectLockFile(lockPath, staleMs);
+    if (inspected.status === "stale") {
+      reclaimStaleLock(lockPath, inspected);
+      return { acquired: false, retryImmediately: true };
+    }
+    if (inspected.status === "gone") {
+      return { acquired: false, retryImmediately: true };
+    }
+    return { acquired: false, retryImmediately: false };
+  }
+}
+
+/** Releases a lockfile only when its contents still match the caller's ownership token. */
+export function releaseLockFile(lockPath, token) {
+  if (!lockPath || !token) {
+    return;
+  }
+  try {
+    const stats = fs.lstatSync(lockPath);
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      return;
+    }
+    const current = fs.readFileSync(lockPath, "utf8").trim();
+    if (current !== token.trim()) {
+      return;
+    }
+    removeFileIfExists(lockPath);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      throw error;
+    }
   }
 }
 
@@ -175,26 +437,17 @@ function withStateLock(cwd, fn) {
   }
 
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let lockToken = null;
   while (true) {
-    try {
-      const fd = fs.openSync(lockPath, "wx", PRIVATE_FILE_MODE);
-      try {
-        fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
+    const attempt = tryAcquireLockOnce(lockPath, LOCK_STALE_MS);
+    if (attempt.acquired) {
+      lockToken = attempt.token;
       break;
-    } catch (error) {
-      if (error?.code !== "EEXIST") {
-        throw error;
-      }
-      if (isStaleLockFile(lockPath)) {
-        removeFileIfExists(lockPath);
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for state lock: ${lockPath}`);
-      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for state lock: ${lockPath}`);
+    }
+    if (!attempt.retryImmediately) {
       Atomics.wait(LOCK_WAIT_BUFFER, 0, 0, LOCK_BACKOFF_MS);
     }
   }
@@ -204,7 +457,7 @@ function withStateLock(cwd, fn) {
     return fn();
   } finally {
     activeStateLocks.delete(lockPath);
-    removeFileIfExists(lockPath);
+    releaseLockFile(lockPath, lockToken);
   }
 }
 
@@ -237,12 +490,19 @@ export function saveState(cwd, state) {
     writeJsonAtomic(resolveStateFile(cwd), nextState);
 
     const retainedIds = new Set(nextJobs.map((job) => job.id));
+    const jobsDir = resolveJobsDir(cwd);
     for (const job of previousJobs) {
       if (retainedIds.has(job.id)) {
         continue;
       }
-      removeJobFile(resolveJobFile(cwd, job.id));
-      removeFileIfExists(job.logFile);
+      try {
+        removeJobFile(resolveJobFile(cwd, job.id));
+        if (isContainedRegularFile(jobsDir, job.logFile)) {
+          removeFileIfExists(job.logFile);
+        }
+      } catch {
+        // Keep pruning remaining dropped jobs if an older record fails validation.
+      }
     }
 
     return nextState;
@@ -307,6 +567,7 @@ export function writeJobFile(cwd, jobId, payload) {
 }
 
 export function readJobFile(jobFile) {
+  assertSafeExistingFile(jobFile);
   return JSON.parse(fs.readFileSync(jobFile, "utf8"));
 }
 

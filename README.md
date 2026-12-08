@@ -85,7 +85,7 @@ You can also symlink `./plugins/codex` into `~/.gemini/config/plugins/codex` and
 
 **Model defaults & notes:**
 
-- By default, Codex uses whatever model and reasoning effort are configured in your `~/.codex/config.toml` or project `.codex/config.toml` (for example `gpt-6.2-sol`), or any model passed explicitly via `--model`.
+- By default, Codex uses the model and reasoning effort configured in `~/.codex/config.toml` or the project's `.codex/config.toml`. Use `--model` to override the configured model, for example `--model gpt-5.4`.
 - `spark` maps to `gpt-5.3-codex-spark`.
 - The bundled `gpt-5-4-prompting` skill is only the static upstream XML-prompting guide (kept under its original name for clean merges with `openai/codex-plugin-cc`) and does not pin or restrict the Codex model.
 

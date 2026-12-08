@@ -28,7 +28,7 @@ import {
   resolveResultJob,
   sortJobsNewestFirst
 } from "./job-control.mjs";
-import { binaryAvailable, terminateProcessTree } from "./process.mjs";
+import { binaryAvailable, isProcessAlive, terminateProcessTree } from "./process.mjs";
 import { interpolateTemplate, loadPromptTemplate } from "./prompts.mjs";
 import {
   renderCancelReport,
@@ -44,6 +44,8 @@ import {
   generateJobId,
   getConfig,
   listJobs,
+  readJobFile,
+  resolveJobFile,
   setConfig,
   updateState,
   upsertJob,
@@ -57,7 +59,8 @@ import {
   createProgressReporter,
   nowIso,
   runTrackedJob,
-  SESSION_ID_ENV
+  SESSION_ID_ENV,
+  stripIndexRequestPayload
 } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -69,6 +72,86 @@ const REVIEW_SCHEMA_PATH = path.join(PLUGIN_ROOT_DIR, "schemas", "review-output.
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const SUMMARY_TEXT_LIMIT = 96;
+const CRASHED_WORKER_MESSAGE = "Background worker exited unexpectedly before recording a final result.";
+const activeInProcessAborts = new Map();
+
+function createLinkedAbortController(callerSignal = null) {
+  const controller = new AbortController();
+  if (!callerSignal) {
+    return { controller, cleanup: () => {} };
+  }
+  if (callerSignal.aborted) {
+    controller.abort();
+    return { controller, cleanup: () => {} };
+  }
+  const onAbort = () => controller.abort();
+  callerSignal.addEventListener("abort", onAbort, { once: true });
+  return {
+    controller,
+    cleanup: () => callerSignal.removeEventListener("abort", onAbort)
+  };
+}
+
+/** Reconciles queued or running jobs whose backing OS worker or owner process is no longer alive. */
+export function reconcileStaleJobs(workspaceRoot) {
+  const jobs = listJobs(workspaceRoot);
+  const hasPotentiallyStale = jobs.some((job) => {
+    if (job.status !== "queued" && job.status !== "running") {
+      return false;
+    }
+    const checkPid = job.executionMode === "in-process" ? job.ownerPid : job.pid;
+    return Number.isInteger(checkPid) && checkPid > 1 && !isProcessAlive(checkPid);
+  });
+  if (!hasPotentiallyStale) {
+    return [];
+  }
+
+  const reconciledIds = [];
+  const completedAt = nowIso();
+  updateState(workspaceRoot, (state) => {
+    for (let index = 0; index < state.jobs.length; index += 1) {
+      const entry = state.jobs[index];
+      if (entry.status !== "queued" && entry.status !== "running") {
+        continue;
+      }
+      const checkPid = entry.executionMode === "in-process" ? entry.ownerPid : entry.pid;
+      if (!Number.isInteger(checkPid) || checkPid <= 1 || isProcessAlive(checkPid)) {
+        continue;
+      }
+
+      reconciledIds.push(entry.id);
+      state.jobs[index] = {
+        ...entry,
+        status: "failed",
+        phase: "failed",
+        pid: null,
+        completedAt,
+        errorMessage: CRASHED_WORKER_MESSAGE
+      };
+
+      try {
+        const jobFile = resolveJobFile(workspaceRoot, entry.id);
+        if (fs.existsSync(jobFile)) {
+          const stored = readJobFile(jobFile);
+          if (stored.status === "queued" || stored.status === "running") {
+            writeJobFile(workspaceRoot, entry.id, {
+              ...stored,
+              status: "failed",
+              phase: "failed",
+              pid: null,
+              completedAt,
+              errorMessage: CRASHED_WORKER_MESSAGE
+            });
+          }
+        }
+      } catch {
+        // Ignore corrupt or missing per-job file during reconciliation.
+      }
+    }
+  });
+
+  return reconciledIds;
+}
 
 export const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
 export const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
@@ -357,7 +440,7 @@ async function enqueueBackgroundJob(cwd, job, workerSubcommand, request) {
     request
   };
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
+  upsertJob(job.workspaceRoot, stripIndexRequestPayload(queuedRecord));
 
   const child = spawnDetachedWorker(cwd, workerSubcommand, job.id);
   try {
@@ -386,12 +469,32 @@ async function enqueueBackgroundJob(cwd, job, workerSubcommand, request) {
   }
 
   if (child.pid != null) {
+    let cancelledBeforeStart = false;
     updateState(job.workspaceRoot, (state) => {
       const targetJob = state.jobs.find((entry) => entry.id === job.id);
+      const jobFile = resolveJobFile(job.workspaceRoot, job.id);
+      const storedJob = fs.existsSync(jobFile) ? readJobFile(jobFile) : null;
+      if (targetJob?.status === "cancelled" || storedJob?.status === "cancelled") {
+        cancelledBeforeStart = true;
+        return;
+      }
       if (targetJob && targetJob.status === "queued" && targetJob.pid == null) {
         targetJob.pid = child.pid;
       }
+      if (storedJob && storedJob.status === "queued" && storedJob.pid == null) {
+        writeJobFile(job.workspaceRoot, job.id, {
+          ...storedJob,
+          pid: child.pid
+        });
+      }
     });
+    if (cancelledBeforeStart) {
+      try {
+        terminateProcessTree(child.pid);
+      } catch {
+        // Best-effort cleanup if cancelled worker already exited.
+      }
+    }
   }
 
   const payload = {
@@ -412,6 +515,7 @@ async function enqueueBackgroundJob(cwd, job, workerSubcommand, request) {
 
 async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
+  reconcileStaleJobs(workspaceRoot);
   const sessionId = resolveSessionId(options.sessionId);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForSession(jobs, sessionId);
@@ -447,6 +551,7 @@ async function executeReviewRun(request) {
     const result = await runAppServerReview(request.cwd, {
       target: reviewTarget,
       model: request.model,
+      signal: request.signal ?? null,
       onProgress: request.onProgress
     });
     const payload = {
@@ -490,6 +595,7 @@ async function executeReviewRun(request) {
     model: request.model,
     sandbox: "read-only",
     outputSchema: readOutputSchema(REVIEW_SCHEMA_PATH),
+    signal: request.signal ?? null,
     onProgress: request.onProgress
   });
   const parsed = parseStructuredOutput(result.finalMessage, {
@@ -570,6 +676,7 @@ async function executeTaskRun(request) {
     model: request.model,
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
+    signal: request.signal ?? null,
     onProgress: request.onProgress,
     persistThread: isResumable,
     threadName:
@@ -652,16 +759,23 @@ async function buildSetupReport(cwd, actionsTaken = []) {
 }
 
 async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
-  const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
+  const parsedTimeout =
+    options.timeoutMs === undefined || options.timeoutMs === null || options.timeoutMs === ""
+      ? DEFAULT_STATUS_WAIT_TIMEOUT_MS
+      : Number(options.timeoutMs);
+  const timeoutMs = Number.isFinite(parsedTimeout) ? Math.max(0, parsedTimeout) : DEFAULT_STATUS_WAIT_TIMEOUT_MS;
   const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
   const deadline = Date.now() + timeoutMs;
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
   if (options.signal?.aborted) {
     throw new Error("Operation aborted.");
   }
+  reconcileStaleJobs(workspaceRoot);
   let snapshot = buildSingleJobSnapshot(cwd, reference);
 
   while (isActiveJobStatus(snapshot.job.status) && Date.now() < deadline) {
     await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())), options.signal ?? null);
+    reconcileStaleJobs(workspaceRoot);
     snapshot = buildSingleJobSnapshot(cwd, reference);
   }
 
@@ -712,6 +826,7 @@ export async function runReview({
   background = false,
   wait = false,
   inProcess = false,
+  signal = null,
   sessionId = null,
   onProgress = null,
   logProgressToStderr = false
@@ -756,20 +871,33 @@ export async function runReview({
   }
 
   const { logFile, progress } = createTrackedProgress(job, { stderr: logProgressToStderr });
-  const execution = await runTrackedJob(
-    job,
-    () =>
-      executeReviewRun({
-        cwd,
-        base,
-        scope,
-        model: normalizedModel,
-        focusText: normalizedFocus,
-        reviewName,
-        onProgress: composeProgress(progress, onProgress)
-      }),
-    { logFile, executionOwner: inProcess ? "in-process" : "worker" }
-  );
+  const { controller, cleanup } = createLinkedAbortController(signal);
+  if (inProcess) {
+    activeInProcessAborts.set(job.id, () => controller.abort());
+  }
+  let execution;
+  try {
+    execution = await runTrackedJob(
+      job,
+      () =>
+        executeReviewRun({
+          cwd,
+          base,
+          scope,
+          model: normalizedModel,
+          focusText: normalizedFocus,
+          reviewName,
+          signal: controller.signal,
+          onProgress: composeProgress(progress, onProgress)
+        }),
+      { logFile, executionOwner: inProcess ? "in-process" : "worker", signal: controller.signal }
+    );
+  } finally {
+    if (inProcess) {
+      activeInProcessAborts.delete(job.id);
+    }
+    cleanup();
+  }
 
   return {
     jobId: job.id,
@@ -796,6 +924,7 @@ export async function runTask({
   wait = false,
   resumable = true,
   inProcess = false,
+  signal = null,
   sessionId = null,
   onProgress = null,
   logProgressToStderr = false
@@ -858,24 +987,37 @@ export async function runTask({
   }
 
   const { logFile, progress } = createTrackedProgress(job, { stderr: logProgressToStderr });
-  const execution = await runTrackedJob(
-    job,
-    () =>
-      executeTaskRun({
-        cwd,
-        model: normalizedModel,
-        effort: normalizedEffort,
-        prompt: trimmedPrompt,
-        write: isWrite,
-        threadId: normalizedThreadId,
-        resumeLast: Boolean(resumeLast),
-        resumable: isResumable,
-        sessionId: effectiveSessionId,
-        jobId: job.id,
-        onProgress: composeProgress(progress, onProgress)
-      }),
-    { logFile, executionOwner: inProcess ? "in-process" : "worker" }
-  );
+  const { controller, cleanup } = createLinkedAbortController(signal);
+  if (inProcess) {
+    activeInProcessAborts.set(job.id, () => controller.abort());
+  }
+  let execution;
+  try {
+    execution = await runTrackedJob(
+      job,
+      () =>
+        executeTaskRun({
+          cwd,
+          model: normalizedModel,
+          effort: normalizedEffort,
+          prompt: trimmedPrompt,
+          write: isWrite,
+          threadId: normalizedThreadId,
+          resumeLast: Boolean(resumeLast),
+          resumable: isResumable,
+          sessionId: effectiveSessionId,
+          jobId: job.id,
+          signal: controller.signal,
+          onProgress: composeProgress(progress, onProgress)
+        }),
+      { logFile, executionOwner: inProcess ? "in-process" : "worker", signal: controller.signal }
+    );
+  } finally {
+    if (inProcess) {
+      activeInProcessAborts.delete(job.id);
+    }
+    cleanup();
+  }
 
   return {
     jobId: job.id,
@@ -893,6 +1035,7 @@ export async function runTask({
 export function getResumeCandidate({ cwd: rawCwd = null, sessionId = null } = {}) {
   const cwd = resolveCommandCwd(rawCwd);
   const workspaceRoot = resolveWorkspaceRoot(cwd);
+  reconcileStaleJobs(workspaceRoot);
   const effectiveSessionId = resolveSessionId(sessionId);
   const jobs = filterJobsForSession(sortJobsNewestFirst(listJobs(workspaceRoot)), effectiveSessionId);
   const candidate = findLatestResumableTaskJob(jobs);
@@ -933,6 +1076,7 @@ export async function getStatus({
   sessionId = null
 } = {}) {
   const cwd = resolveCommandCwd(rawCwd);
+  reconcileStaleJobs(resolveWorkspaceRoot(cwd));
   const reference = String(jobId ?? "").trim();
   if (reference) {
     const payload = wait
@@ -979,8 +1123,10 @@ export function getResult({ cwd: rawCwd = null, jobId = "", sessionId = null } =
 /** Cancels an active background Codex job and marks its state cancelled. */
 export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = null } = {}) {
   const cwd = resolveCommandCwd(rawCwd);
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  reconcileStaleJobs(workspaceRoot);
   const reference = String(jobId ?? "").trim();
-  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, {
+  const { job } = resolveCancelableJob(cwd, reference, {
     env: process.env,
     sessionId: resolveSessionId(sessionId)
   });
@@ -988,14 +1134,26 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
   const threadId = existing.threadId ?? job.threadId ?? null;
   const turnId = existing.turnId ?? job.turnId ?? null;
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
-  if (interrupt.attempted) {
-    appendLogLine(
-      job.logFile,
-      interrupt.interrupted
-        ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
-        : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
-    );
+  const abortInProcess = activeInProcessAborts.get(job.id);
+  let interrupt = { attempted: false, interrupted: false, transport: null, detail: null };
+  if (abortInProcess) {
+    abortInProcess();
+    interrupt = {
+      attempted: Boolean(threadId && turnId),
+      interrupted: true,
+      transport: "in-process",
+      detail: "Aborted in-process turn."
+    };
+  } else {
+    interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+    if (interrupt.attempted) {
+      appendLogLine(
+        job.logFile,
+        interrupt.interrupted
+          ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
+          : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
+      );
+    }
   }
 
   const executionMode = existing.executionMode ?? job.executionMode ?? "worker";

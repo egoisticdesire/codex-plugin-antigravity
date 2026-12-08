@@ -230,3 +230,36 @@ test("collectReviewContext does not follow untracked symlinks outside the reposi
   assert.doesNotMatch(context.content, /TOP_SECRET_EXTERNAL_TOKEN/);
   assert.match(context.content, /### leaked-link\.txt\n\(skipped: symlink not followed\)/);
 });
+
+test("collectReviewContext handles non-ASCII untracked filenames via NUL-delimited git output", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(cwd, "café.js"), "export const coffee = 'LATTE_MARKER';\n", "utf8");
+
+  const target = resolveReviewTarget(cwd, { scope: "working-tree" });
+  const context = collectReviewContext(cwd, target);
+
+  assert.equal(context.changedFiles.includes("café.js"), true);
+  assert.match(context.content, /LATTE_MARKER/);
+});
+
+test("collectReviewContext rejects flag-like base refs and disables core.fsmonitor", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  run("git", ["config", "core.fsmonitor", "touch fsmonitor-ran && false"], { cwd });
+
+  const workingTree = resolveReviewTarget(cwd, { scope: "working-tree" });
+  collectReviewContext(cwd, workingTree);
+  assert.equal(fs.existsSync(path.join(cwd, "fsmonitor-ran")), false);
+
+  assert.throws(
+    () => collectReviewContext(cwd, { mode: "branch", label: "branch diff", baseRef: "--all", explicit: true }),
+    /Invalid Git base reference/
+  );
+});

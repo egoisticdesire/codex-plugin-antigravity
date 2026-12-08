@@ -2,8 +2,7 @@
   "mcpServers": {
     "companion": {
       "command": "node",
-      "args": ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"],
-      "timeoutSeconds": 1800
+      "args": ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"]
     }
   }
 }

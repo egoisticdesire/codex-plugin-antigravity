@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for Google Antigravity.
 import type {
   ClientInfo,
   InitializeCapabilities,
@@ -6,11 +7,14 @@ import type {
   ServerNotification
 } from "../../.generated/app-server-types/index.js";
 import type {
-  ExternalAgentConfigImportParams,
-  ExternalAgentConfigImportResponse,
+  ConfigReadParams,
+  ConfigReadResponse,
+  GetAccountParams,
+  GetAccountResponse,
   ReviewStartParams,
   ReviewStartResponse,
   ReviewTarget,
+  SandboxPolicy,
   Thread,
   ThreadItem,
   ThreadListParams,
@@ -35,6 +39,7 @@ export type {
   InitializeParams,
   InitializeResponse,
   ReviewTarget,
+  SandboxPolicy,
   Thread,
   ThreadItem,
   ThreadListParams,
@@ -58,7 +63,8 @@ export interface CodexAppServerClientOptions {
 
 export interface AppServerMethodMap {
   initialize: { params: InitializeParams; result: InitializeResponse };
-  "externalAgentConfig/import": { params: ExternalAgentConfigImportParams; result: ExternalAgentConfigImportResponse };
+  "account/read": { params: GetAccountParams; result: GetAccountResponse };
+  "config/read": { params: ConfigReadParams; result: ConfigReadResponse };
   "thread/start": { params: ThreadStartParams; result: ThreadStartResponse };
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
   "thread/name/set": { params: ThreadSetNameParams; result: ThreadSetNameResponse };

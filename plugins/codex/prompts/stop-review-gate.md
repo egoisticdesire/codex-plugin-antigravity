@@ -1,3 +1,5 @@
+<!-- Modified from openai/codex-plugin-cc for Google Antigravity. -->
+
 <task>
 Run a stop-gate review of the previous agent turn.
 Only review the work from the previous agent turn.

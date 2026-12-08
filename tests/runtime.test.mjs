@@ -11,12 +11,15 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { canConnectLocalSockets, initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { createBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import {
+  clearBrokerSession,
   createBrokerSessionDir,
+  ensureBrokerSession,
   loadBrokerSession,
   saveBrokerSession,
-  teardownBrokerSession
+  teardownBrokerSession,
+  withBrokerLock
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { listJobs, resolveStateDir, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
@@ -1278,7 +1281,7 @@ test("result returns the stored output for the latest finished job by default", 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "Reviewed uncommitted changes.\nNo material issues found.\n\nCodex session ID: thr_review_finished\nResume in Codex: codex resume thr_review_finished\n"
+    "Reviewed uncommitted changes.\nNo material issues found.\n\nCodex session ID: thr_review_finished\n"
   );
 });
 
@@ -1376,7 +1379,7 @@ test("result without a job id prefers the latest finished job from the current s
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "Current session output.\n\nCodex session ID: thr_current\nResume in Codex: codex resume thr_current\n"
+    "Current session output.\n\nCodex session ID: thr_current\n"
   );
 });
 
@@ -2421,4 +2424,200 @@ test("setup clears stale broker.json and falls back cleanly when broker socket d
   assert.equal(payload.ready, true);
   assert.equal(payload.sessionRuntime.mode, "direct");
   assert.equal(loadBrokerSession(repo), null);
+});
+
+test("resuming a prior write task with read-only mode enforces readOnly sandboxPolicy on turn/start", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const first = run("node", [SCRIPT, "task", "--write", "make initial change"], {
+    cwd: repo,
+    env: {
+      ...buildEnv(binDir),
+      CODEX_COMPANION_SESSION_ID: "sess-sandbox-resume"
+    }
+  });
+  assert.equal(first.status, 0, first.stderr);
+
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "inspect result read-only"], {
+    cwd: repo,
+    env: {
+      ...buildEnv(binDir),
+      CODEX_COMPANION_SESSION_ID: "sess-sandbox-resume"
+    }
+  });
+  assert.equal(resumed.status, 0, resumed.stderr);
+
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.deepEqual(fakeState.lastTurnStart.sandboxPolicy, {
+    type: "readOnly",
+    networkAccess: false
+  });
+});
+
+test("cancelled queued jobs are not resurrected when task-worker starts", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const jobId = "task-cancelled-before-boot";
+  writeJobFile(repo, jobId, {
+    id: jobId,
+    status: "cancelled",
+    phase: "cancelled",
+    workspaceRoot: repo,
+    request: {
+      cwd: repo,
+      prompt: "should never run",
+      write: true,
+      jobId
+    }
+  });
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [
+      {
+        id: jobId,
+        status: "cancelled",
+        phase: "cancelled",
+        updatedAt: new Date().toISOString()
+      }
+    ]
+  });
+
+  const worker = run("node", [SCRIPT, "task-worker", "--cwd", repo, "--job-id", jobId], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.equal(listJobs(repo).find((entry) => entry.id === jobId)?.status, "cancelled");
+  assert.equal(fs.existsSync(path.join(binDir, "fake-codex-state.json")), false);
+});
+
+test("single-argument task prompt mentioning --write stays read-only", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const result = run("node", [SCRIPT, "task", "explain why --write failed on Windows"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(result.status, 0, result.stderr);
+
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.deepEqual(fakeState.lastTurnStart.sandboxPolicy, {
+    type: "readOnly",
+    networkAccess: false
+  });
+  assert.match(fakeState.lastTurnStart.prompt, /--write/);
+});
+
+test("stop hook preserves multi-line BLOCK reason details and status reconciles dead worker PIDs", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "multiline-block");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(setup.status, 0, setup.stderr);
+
+  const blocked = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({ cwd: repo })
+  });
+  assert.equal(blocked.status, 0, blocked.stderr);
+  const hookPayload = JSON.parse(blocked.stdout);
+  assert.equal(hookPayload.decision, "continue");
+  assert.match(hookPayload.reason, /Second line concrete detail at src\/app\.js:9/);
+
+  const deadJobId = "task-crashed-worker";
+  writeJobFile(repo, deadJobId, {
+    id: deadJobId,
+    status: "running",
+    phase: "running",
+    executionMode: "worker",
+    pid: 999999,
+    workspaceRoot: repo
+  });
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: true },
+    jobs: [
+      {
+        id: deadJobId,
+        status: "running",
+        phase: "running",
+        executionMode: "worker",
+        pid: 999999,
+        updatedAt: new Date().toISOString()
+      }
+    ]
+  });
+
+  const statusRes = run("node", [SCRIPT, "status", deadJobId, "--cwd", repo, "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(statusRes.status, 0, statusRes.stderr);
+  const reconciled = JSON.parse(statusRes.stdout).job;
+  assert.equal(reconciled.status, "failed");
+  assert.equal(reconciled.pid, null);
+  assert.match(reconciled.errorMessage, /exited unexpectedly/);
+});
+
+test("withBrokerLock releases queue on error and ensureBrokerSession preserves EPERM brokers", async (t) => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  await assert.rejects(
+    withBrokerLock(repo, async () => {
+      throw new Error("boom inside lock");
+    }),
+    /boom inside lock/
+  );
+  const second = await withBrokerLock(repo, async () => "ok");
+  assert.equal(second, "ok");
+
+  if (!(await canConnectLocalSockets())) {
+    const liveDir = createBrokerSessionDir();
+    const endpoint = createBrokerEndpoint(liveDir);
+    const socketPath = endpoint.replace(/^unix:/, "");
+    const server = net.createServer();
+    await new Promise((resolve) => server.listen(socketPath, resolve));
+    let killCalled = false;
+    t.after(async () => {
+      await new Promise((resolve) => server.close(resolve));
+      teardownBrokerSession({ endpoint, sessionDir: liveDir, pidFile: null, logFile: null });
+      clearBrokerSession(repo);
+    });
+    saveBrokerSession(repo, {
+      endpoint,
+      sessionDir: liveDir,
+      pid: process.pid
+    });
+
+    const resolved = await ensureBrokerSession(repo, {
+      killProcess: () => {
+        killCalled = true;
+      }
+    });
+    assert.equal(resolved, null);
+    assert.equal(killCalled, false);
+    assert.notEqual(loadBrokerSession(repo), null);
+  }
 });

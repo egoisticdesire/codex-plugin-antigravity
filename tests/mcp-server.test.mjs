@@ -380,3 +380,72 @@ test("mcp-server handles background review and concurrent codex_status/codex_can
     clearBrokerSession(repo);
   }
 });
+
+test("mcp-server rejects invalid JSON-RPC envelopes and aborts slow foreground codex_task on notifications/cancelled", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "interruptible-slow-task");
+  initGitRepo(repo);
+
+  const harness = startMcpHarness(buildEnv(binDir), repo);
+  t.after(async () => {
+    if (harness.child.exitCode === null) {
+      harness.child.kill("SIGTERM");
+    }
+  });
+
+  await harness.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" }
+  });
+  harness.notify("notifications/initialized", {});
+
+  harness.sendRaw({ jsonrpc: "1.0", id: 901, method: "ping" });
+  harness.sendRaw({ jsonrpc: "2.0", id: { nested: 1 }, method: "ping" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const versionErr = harness.rawResponses.find((entry) => entry.id === 901);
+  assert.equal(versionErr?.error?.code, -32600);
+  const badIdErr = harness.notifications.find(
+    (entry) => entry.error?.code === -32600 && /request id/i.test(entry.error?.message ?? "")
+  );
+  assert.ok(badIdErr);
+
+  harness.sendRaw({
+    jsonrpc: "2.0",
+    id: 902,
+    method: "tools/call",
+    params: {
+      name: "codex_task",
+      arguments: { cwd: repo, prompt: "slow foreground work", write: true, sessionId: "mcp-cancel-fg" }
+    }
+  });
+
+  let runningJob = null;
+  for (let i = 0; i < 40; i += 1) {
+    runningJob = listJobs(repo).find((job) => job.sessionId === "mcp-cancel-fg" && job.status === "running");
+    if (runningJob) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(runningJob, "expected foreground MCP task to enter running state");
+
+  harness.notify("notifications/cancelled", { requestId: 902 });
+  let cancelledJob = null;
+  for (let i = 0; i < 40; i += 1) {
+    cancelledJob = listJobs(repo).find((job) => job.id === runningJob.id);
+    if (cancelledJob?.status === "cancelled") {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(cancelledJob?.status, "cancelled");
+
+  const closeExit = await harness.close();
+  assert.equal(closeExit.code, 0, harness.getStderr());
+  assert.equal(
+    harness.rawResponses.some((entry) => entry.id === 902),
+    false
+  );
+});

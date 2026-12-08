@@ -32,6 +32,8 @@ Run a native read-only Codex code review against local git state (`[--wait|--bac
 Call `call_mcp_tool`:
 - `ServerName`: `"codex_companion"`
 - `ToolName`: `"codex_review"`
-- `Arguments`: `{ cwd, base, scope, model, background }` (omit unset optional fields).
+- `Arguments`: `{ cwd, base, scope, model, background, sessionId }` (omit unset optional fields).
 
-If `background: false`, return the tool output verbatim. If `background: true`, return the launch output and tell the user they can check progress with `/codex-status`.
+Pass `sessionId` on each call when known to keep concurrent conversations in the same workspace isolated. For `--wait` or **Wait for results**, launch with `background: true` if the review may take more than 2 minutes. Poll `codex_status` with `{ cwd, jobId, sessionId, wait: true, timeoutMs: 120000 }` up to 8 times. Once the job reaches a terminal state, call `codex_result` with `{ cwd, jobId, sessionId }` and return its output verbatim.
+
+If `background: false`, return the tool output verbatim. If `background: true` (when background execution was requested), return the launch output and tell the user they can check progress with `/codex-status`.

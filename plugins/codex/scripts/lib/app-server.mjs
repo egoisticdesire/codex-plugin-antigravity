@@ -15,7 +15,7 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { clearBrokerSessionIfMatching, ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
-import { terminateProcessTree } from "./process.mjs";
+import { resolveTrustedCommand, terminateProcessTree } from "./process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../plugin.json", import.meta.url);
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
@@ -85,8 +85,8 @@ class AppServerClientBase {
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
   request(method, params) {
-    if (this.closed) {
-      throw new Error("codex app-server client is closed.");
+    if (this.closed || this.exitResolved) {
+      return Promise.reject(this.exitError ?? new Error("codex app-server client is closed."));
     }
 
     const id = this.nextId;
@@ -94,7 +94,12 @@ class AppServerClientBase {
 
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, method });
-      this.sendMessage({ id, method, params });
+      try {
+        this.sendMessage({ id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -167,6 +172,7 @@ class AppServerClientBase {
     }
 
     this.exitResolved = true;
+    this.closed = true;
     this.exitError = error ?? null;
 
     for (const pending of this.pending.values()) {
@@ -188,16 +194,22 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
-    this.proc = spawn("codex", ["app-server"], {
+    const env = this.options.env ?? process.env;
+    const codexCommand = resolveTrustedCommand("codex", env, this.cwd);
+    this.proc = spawn(codexCommand, ["app-server"], {
       cwd: this.cwd,
-      env: this.options.env ?? process.env,
+      env,
       stdio: ["pipe", "pipe", "pipe"],
-      shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
+      shell: process.platform === "win32",
       windowsHide: true
     });
 
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
+
+    this.proc.stdin.on("error", (error) => {
+      this.handleExit(error);
+    });
 
     this.proc.stderr.on("data", (chunk) => {
       this.stderr += chunk;
@@ -359,11 +371,14 @@ export class CodexAppServerClient {
       if (client.transport === "broker") {
         const taggedError = /** @type {ProtocolError} */ (error);
         taggedError.transport = "broker";
-        const isStaleSocketError = taggedError?.code === "ENOENT" || taggedError?.code === "ECONNREFUSED";
+        const code = taggedError?.code;
+        const isStaleSocketError =
+          code === "ENOENT" || code === "ECONNREFUSED" || code === "EPIPE" || code === "ECONNRESET";
+        const isPermissionError = code === "EPERM" || code === "EACCES";
         if (isStaleSocketError && (loadedFromSession || !pinnedEnvEndpoint)) {
           clearBrokerSessionIfMatching(cwd, brokerEndpoint);
         }
-        if (options.reuseExistingBroker && isStaleSocketError) {
+        if (isPermissionError || (options.reuseExistingBroker && isStaleSocketError)) {
           await client.close().catch(() => {});
           const directClient = new SpawnedCodexAppServerClient(cwd, options);
           await directClient.initialize();

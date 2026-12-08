@@ -50,14 +50,16 @@ function outputCommandResult(payload, rendered, asJson) {
   outputResult(asJson ? payload : rendered, asJson);
 }
 
-/** Parses CLI arguments passed either as a single quoted string or an argv array. */
+/** Parses CLI arguments passed either as a raw flag string or an argv array without splitting plain prompts. */
 function normalizeArgv(argv) {
   if (argv.length === 1) {
     const [raw] = argv;
     if (!raw || !raw.trim()) {
       return [];
     }
-    return splitRawArgumentString(raw);
+    if (/^\s*-/.test(raw)) {
+      return splitRawArgumentString(raw);
+    }
   }
   return argv;
 }
@@ -99,7 +101,7 @@ async function handleSetup(argv) {
 }
 
 /** Handles the `review` and `adversarial-review` subcommands. */
-async function handleReviewCommand(argv, reviewName) {
+async function handleReviewCommand(argv, reviewName, signal) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["base", "scope", "model", "cwd"],
     booleanOptions: ["json", "background", "wait"],
@@ -117,6 +119,7 @@ async function handleReviewCommand(argv, reviewName) {
     reviewName,
     background: Boolean(options.background),
     wait: Boolean(options.wait),
+    signal,
     logProgressToStderr: !options.json && !options.background
   });
 
@@ -127,7 +130,7 @@ async function handleReviewCommand(argv, reviewName) {
 }
 
 /** Handles the `task` subcommand. */
-async function handleTask(argv) {
+async function handleTask(argv, signal) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file", "thread-id"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "wait", "non-resumable"],
@@ -151,6 +154,7 @@ async function handleTask(argv) {
     background: Boolean(options.background),
     wait: Boolean(options.wait),
     resumable: !options["non-resumable"],
+    signal,
     logProgressToStderr: !options.json && !options.background
   });
 
@@ -249,39 +253,57 @@ async function main() {
     return;
   }
 
-  switch (subcommand) {
-    case "setup":
-      await handleSetup(argv);
-      break;
-    case "review":
-      await handleReviewCommand(argv, "Review");
-      break;
-    case "adversarial-review":
-      await handleReviewCommand(argv, "Adversarial Review");
-      break;
-    case "task":
-      await handleTask(argv);
-      break;
-    case "task-worker":
-      await handleTaskWorker(argv);
-      break;
-    case "review-worker":
-      await handleReviewWorker(argv);
-      break;
-    case "status":
-      await handleStatus(argv);
-      break;
-    case "result":
-      handleResult(argv);
-      break;
-    case "task-resume-candidate":
-      handleTaskResumeCandidate(argv);
-      break;
-    case "cancel":
-      await handleCancel(argv);
-      break;
-    default:
-      throw new Error(`Unknown subcommand: ${subcommand}`);
+  const runController = new AbortController();
+  const handleTerminationSignal = (signalName) => {
+    if (!runController.signal.aborted) {
+      runController.abort();
+      process.exitCode = signalName === "SIGINT" ? 130 : 143;
+      setTimeout(() => {
+        process.exit(process.exitCode);
+      }, 1000).unref?.();
+    }
+  };
+  process.on("SIGTERM", handleTerminationSignal);
+  process.on("SIGINT", handleTerminationSignal);
+
+  try {
+    switch (subcommand) {
+      case "setup":
+        await handleSetup(argv);
+        break;
+      case "review":
+        await handleReviewCommand(argv, "Review", runController.signal);
+        break;
+      case "adversarial-review":
+        await handleReviewCommand(argv, "Adversarial Review", runController.signal);
+        break;
+      case "task":
+        await handleTask(argv, runController.signal);
+        break;
+      case "task-worker":
+        await handleTaskWorker(argv);
+        break;
+      case "review-worker":
+        await handleReviewWorker(argv);
+        break;
+      case "status":
+        await handleStatus(argv);
+        break;
+      case "result":
+        handleResult(argv);
+        break;
+      case "task-resume-candidate":
+        handleTaskResumeCandidate(argv);
+        break;
+      case "cancel":
+        await handleCancel(argv);
+        break;
+      default:
+        throw new Error(`Unknown subcommand: ${subcommand}`);
+    }
+  } finally {
+    process.off("SIGTERM", handleTerminationSignal);
+    process.off("SIGINT", handleTerminationSignal);
   }
 }
 

@@ -32,7 +32,7 @@ test("Antigravity plugin manifest, mcp_config, and hooks are present without Cla
   const mcpConfig = JSON.parse(read("mcp_config.json"));
   assert.equal(mcpConfig.mcpServers.companion.command, "node");
   assert.deepEqual(mcpConfig.mcpServers.companion.args, ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"]);
-  assert.equal(mcpConfig.mcpServers.companion.timeoutSeconds >= 300, true);
+  assert.equal(mcpConfig.mcpServers.companion.timeoutSeconds, undefined);
 
   const hooks = JSON.parse(read("hooks.json"));
   assert.equal(Array.isArray(hooks["codex-session-lifecycle"].SessionStart), true);
@@ -93,12 +93,26 @@ test("codex-rescue subagent and skill route through codex_companion codex_task",
   assert.match(agent, /^mainAgent: false$/m);
   assert.match(agent, /^inheritMcp: true$/m);
   assert.doesNotMatch(agent, /- call_mcp_tool/);
-  assert.match(agent, /ServerName.*codex_companion/);
-  assert.match(agent, /ToolName.*codex_task/);
+  assert.match(agent, /codex_companion/);
+  assert.match(agent, /codex_task/);
+  assert.match(agent, /codex_status/);
+  assert.match(agent, /codex_result/);
+  assert.match(agent, /--write/);
+  assert.match(agent, /--read-only/);
   assert.match(agent, /gpt-5\.3-codex-spark/);
 
-  assert.match(runtimeSkill, /ToolName.*codex_task/);
+  assert.match(runtimeSkill, /codex_task/);
+  assert.match(runtimeSkill, /codex_status/);
   assert.match(resultHandling, /\/codex-setup/);
+  for (const skillName of [
+    "codex-review",
+    "codex-adversarial-review",
+    "codex-status",
+    "codex-result",
+    "codex-cancel"
+  ]) {
+    assert.match(read(path.join("skills", skillName, "SKILL.md")), /sessionId/);
+  }
   assert.match(readme, /codex-plugin-ag/);
   assert.match(readme, /\/codex-rescue/);
   assert.match(readme, /\/codex-review/);

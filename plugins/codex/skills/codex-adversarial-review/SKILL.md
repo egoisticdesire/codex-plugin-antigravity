@@ -30,6 +30,8 @@ Run a steerable read-only adversarial review (`[--wait|--background] [--base <re
 Call `call_mcp_tool`:
 - `ServerName`: `"codex_companion"`
 - `ToolName`: `"codex_adversarial_review"`
-- `Arguments`: `{ cwd, base, scope, focus, model, background }` (pass any trailing focus text in `focus`; omit unset optional fields).
+- `Arguments`: `{ cwd, base, scope, focus, model, background, sessionId }` (pass any trailing focus text in `focus`; omit unset optional fields).
 
-If `background: false`, return the tool output verbatim. If `background: true`, return the launch output and tell the user they can check progress with `/codex-status`.
+Pass `sessionId` on each call when known to keep concurrent conversations in the same workspace isolated. For `--wait` or **Wait for results**, launch with `background: true` if the review may take more than 2 minutes. Poll `codex_status` with `{ cwd, jobId, sessionId, wait: true, timeoutMs: 120000 }` up to 8 times. Once the job reaches a terminal state, call `codex_result` with `{ cwd, jobId, sessionId }` and return its output verbatim.
+
+If `background: false`, return the tool output verbatim. If `background: true` (when background execution was requested), return the launch output and tell the user they can check progress with `/codex-status`.
