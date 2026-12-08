@@ -2,11 +2,15 @@
 
 Unofficial Antigravity adaptation of [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) (Apache-2.0).
 
-## Install
+## Install & Update
+
+Re-running `agy plugin install` replaces an existing installation in place while preserving your enable/disable preference:
 
 ```bash
 agy plugin install https://github.com/egoisticdesire/codex-plugin-ag/tree/main/plugins/codex
 ```
+
+To uninstall, run `agy plugin uninstall codex` or remove it via **Customizations > Plugins** in the UI.
 
 ## Components
 

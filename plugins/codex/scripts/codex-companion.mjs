@@ -16,12 +16,11 @@ import {
   runReviewWorker,
   runSetup,
   runTask,
-  runTaskWorker,
-  runTransfer
+  runTaskWorker
 } from "./lib/companion-service.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 
-/** Печатает справку по CLI-подкомандам companion-скрипта. */
+/** Prints CLI usage help for companion subcommands. */
 function printUsage() {
   console.log(
     [
@@ -30,7 +29,6 @@ function printUsage() {
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--thread-id <id>|--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
-      "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
@@ -38,7 +36,7 @@ function printUsage() {
   );
 }
 
-/** Выводит отрендеренный текст или JSON-полезную нагрузку в stdout. */
+/** Writes rendered text or a formatted JSON payload to stdout. */
 function outputResult(value, asJson) {
   if (asJson) {
     console.log(JSON.stringify(value, null, 2));
@@ -47,12 +45,12 @@ function outputResult(value, asJson) {
   }
 }
 
-/** Выбирает JSON-объект или текстовый вывод в зависимости от флага `--json`. */
+/** Outputs either the JSON payload or the rendered text based on --json. */
 function outputCommandResult(payload, rendered, asJson) {
   outputResult(asJson ? payload : rendered, asJson);
 }
 
-/** Разбирает переданную одной строкой или массивом командную строку аргументов. */
+/** Parses CLI arguments passed either as a single quoted string or an argv array. */
 function normalizeArgv(argv) {
   if (argv.length === 1) {
     const [raw] = argv;
@@ -64,7 +62,7 @@ function normalizeArgv(argv) {
   return argv;
 }
 
-/** Парсит аргументы подкоманды с поддержкой короткого флага `-C` для каталога. */
+/** Parses subcommand flags with support for the -C working-directory shorthand. */
 function parseCommandInput(argv, config = {}) {
   return parseArgs(normalizeArgv(argv), {
     ...config,
@@ -75,7 +73,7 @@ function parseCommandInput(argv, config = {}) {
   });
 }
 
-/** Считывает текст задания из `--prompt-file`, позиционных аргументов или stdin. */
+/** Reads prompt text from --prompt-file, positional arguments, or piped stdin. */
 function readTaskPrompt(cwd, options, positionals) {
   if (options["prompt-file"]) {
     return fs.readFileSync(path.resolve(cwd, options["prompt-file"]), "utf8");
@@ -85,7 +83,7 @@ function readTaskPrompt(cwd, options, positionals) {
   return positionalPrompt || readStdinIfPiped();
 }
 
-/** Обрабатывает подкоманду `setup`. */
+/** Handles the `setup` subcommand. */
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -100,7 +98,7 @@ async function handleSetup(argv) {
   outputCommandResult(result.payload, result.rendered, options.json);
 }
 
-/** Обрабатывает подкоманды `review` и `adversarial-review`. */
+/** Handles the `review` and `adversarial-review` subcommands. */
 async function handleReviewCommand(argv, reviewName) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["base", "scope", "model", "cwd"],
@@ -128,7 +126,7 @@ async function handleReviewCommand(argv, reviewName) {
   }
 }
 
-/** Обрабатывает подкоманду `task`. */
+/** Handles the `task` subcommand. */
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file", "thread-id"],
@@ -161,21 +159,7 @@ async function handleTask(argv) {
   }
 }
 
-/** Обрабатывает подкоманду `transfer`. */
-async function handleTransfer(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "source"],
-    booleanOptions: ["json"]
-  });
-
-  const result = await runTransfer({
-    cwd: options.cwd,
-    source: options.source
-  });
-  outputCommandResult(result.payload, result.rendered, options.json);
-}
-
-/** Обрабатывает фоновый worker для `task`. */
+/** Handles the detached `task-worker` background entrypoint. */
 async function handleTaskWorker(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "job-id"]
@@ -186,7 +170,7 @@ async function handleTaskWorker(argv) {
   });
 }
 
-/** Обрабатывает фоновый worker для `review` и `adversarial-review`. */
+/** Handles the detached `review-worker` background entrypoint. */
 async function handleReviewWorker(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "job-id"]
@@ -197,7 +181,7 @@ async function handleReviewWorker(argv) {
   });
 }
 
-/** Обрабатывает подкоманду `status`. */
+/** Handles the `status` subcommand. */
 async function handleStatus(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd", "timeout-ms", "poll-interval-ms"],
@@ -215,7 +199,7 @@ async function handleStatus(argv) {
   outputCommandResult(result.payload, result.rendered, options.json);
 }
 
-/** Обрабатывает подкоманду `result`. */
+/** Handles the `result` subcommand. */
 function handleResult(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -229,7 +213,7 @@ function handleResult(argv) {
   outputCommandResult(result.payload, result.rendered, options.json);
 }
 
-/** Обрабатывает подкоманду `task-resume-candidate`. */
+/** Handles the `task-resume-candidate` subcommand. */
 function handleTaskResumeCandidate(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -242,7 +226,7 @@ function handleTaskResumeCandidate(argv) {
   outputCommandResult(result.payload, result.rendered, options.json);
 }
 
-/** Обрабатывает подкоманду `cancel`. */
+/** Handles the `cancel` subcommand. */
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -256,7 +240,7 @@ async function handleCancel(argv) {
   outputCommandResult(result.payload, result.rendered, options.json);
 }
 
-/** Точка входа CLI-обёртки companion-скрипта. */
+/** Entrypoint for the companion CLI wrapper. */
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
@@ -276,9 +260,6 @@ async function main() {
       break;
     case "task":
       await handleTask(argv);
-      break;
-    case "transfer":
-      await handleTransfer(argv);
       break;
     case "task-worker":
       await handleTaskWorker(argv);

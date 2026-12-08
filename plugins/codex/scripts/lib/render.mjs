@@ -107,7 +107,7 @@ function formatCodexResumeCommand(job) {
   return `codex resume ${job.threadId}`;
 }
 
-/** Добавляет таблицу активных заданий со ссылками на команды Antigravity. */
+/** Renders a section listing jobs with follow-up command hints. */
 function appendActiveJobsTable(lines, jobs) {
   lines.push("Active jobs:");
   lines.push("| Job | Kind | Status | Phase | Elapsed | Codex Session ID | Summary | Actions |");
@@ -123,7 +123,7 @@ function appendActiveJobsTable(lines, jobs) {
   }
 }
 
-/** Добавляет подробную информацию о задании и подсказки следующих шагов. */
+/** Appends detailed job metadata and next-step commands. */
 function pushJobDetails(lines, job, options = {}) {
   lines.push(`- ${formatJobLine(job)}`);
   if (job.summary) {
@@ -448,7 +448,7 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-/** Формирует текстовый отчёт об отмене задания. */
+/** Renders a human-readable job cancellation summary. */
 export function renderCancelReport(job) {
   const lines = [
     "# Codex Cancel",

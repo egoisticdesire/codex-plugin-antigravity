@@ -33,6 +33,20 @@ agy plugin install https://github.com/egoisticdesire/codex-plugin-ag/tree/main/p
 
 Then run `/codex-setup` in Antigravity (or check readiness via `codex_setup`) to verify your local Codex CLI and auth status. No plugin reload command is required — Antigravity loads installed plugins automatically on the next turn.
 
+### Update & Uninstall
+
+Re-running the install command replaces an existing installation in place while preserving your enable/disable preference:
+
+```bash
+agy plugin install https://github.com/egoisticdesire/codex-plugin-ag/tree/main/plugins/codex
+```
+
+To remove the plugin completely, use the Antigravity CLI or **Customizations > Plugins** in the UI:
+
+```bash
+agy plugin uninstall codex
+```
+
 ### Local Development Install
 
 If you are developing against a local clone:
@@ -94,10 +108,10 @@ When enabled, the `Stop` hook runs a targeted Codex check after agent code-editi
 
 ## Differences from `openai/codex-plugin-cc`
 
-- Antigravity plugins expose MCP tools (`codex_companion`), `skills/`, `agents/`, and root `hooks.json` instead of Claude Code's `commands/` and `${CLAUDE_PLUGIN_ROOT}` Bash routing.
+- Antigravity plugins expose MCP tools (`codex_companion`), `skills/`, `agents/`, and root `hooks.json` instead of upstream `commands/` and shell hook wrappers.
 - `review --background` and `adversarial-review --background` enqueue real detached `review-worker` processes instead of relying on host shell backgrounding.
 - `SessionEnd` hooks are not supported in Antigravity; the local `app-server-broker` shuts down gracefully on MCP exit or after an idle timeout (`CODEX_COMPANION_BROKER_IDLE_MS`, 15 minutes by default), and `SessionStart` cleans up stale sockets.
-- `transfer` (importing `~/.claude/projects/*.jsonl`) remains available via `node plugins/codex/scripts/codex-companion.mjs transfer --source <path>` for legacy Claude transcripts.
+- Legacy external-session `transfer` is omitted because Antigravity runs native Codex subagent threads directly via MCP.
 
 ## License & Attribution
 

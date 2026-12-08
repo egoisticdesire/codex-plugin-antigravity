@@ -20,7 +20,7 @@ const TRANSCRIPT_TAIL_LIMIT_BYTES = 64 * 1024;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(SCRIPT_DIR, "..");
 
-/** Считывает входной JSON-контекст события Stop из stdin. */
+/** Reads the JSON hook payload for the Stop event from stdin. */
 function readHookInput() {
   const raw = fs.readFileSync(0, "utf8").trim();
   if (!raw) {
@@ -29,12 +29,12 @@ function readHookInput() {
   return JSON.parse(raw);
 }
 
-/** Печатает JSON-ответ в stdout в формате контракта Antigravity Stop hook. */
+/** Writes the JSON response expected by the Antigravity Stop hook contract. */
 function emitOutput(payload = {}) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
-/** Записывает диагностическую заметку в stderr без влияния на stdout-контракт. */
+/** Writes an informational note to stderr without affecting the stdout contract. */
 function logNote(message) {
   if (!message) {
     return;
@@ -42,7 +42,7 @@ function logNote(message) {
   process.stderr.write(`${message}\n`);
 }
 
-/** Определяет рабочий каталог из camelCase/legacy полей входного контекста. */
+/** Resolves the workspace directory from the hook payload or current working directory. */
 function resolveHookCwd(input = {}) {
   if (typeof input.cwd === "string" && input.cwd.trim()) {
     return input.cwd.trim();
@@ -53,15 +53,15 @@ function resolveHookCwd(input = {}) {
       return first.trim();
     }
   }
-  return process.env.CLAUDE_PROJECT_DIR || process.cwd();
+  return process.cwd();
 }
 
-/** Извлекает идентификатор текущей беседы или сессии. */
+/** Resolves the active conversation or session ID from the hook payload or environment. */
 function resolveHookSessionId(input = {}) {
   return input.conversationId || input.session_id || process.env[SESSION_ID_ENV] || null;
 }
 
-/** Отбирает задания, относящиеся к текущей сессии, если она известна. */
+/** Filters tracked jobs to the current session when a session ID is available. */
 function filterJobsForCurrentSession(jobs, input = {}) {
   const sessionId = resolveHookSessionId(input);
   if (!sessionId) {
@@ -70,7 +70,7 @@ function filterJobsForCurrentSession(jobs, input = {}) {
   return jobs.filter((job) => job.sessionId === sessionId);
 }
 
-/** Извлекает текст последнего ответа ассистента из JSON-записи транскрипта Antigravity. */
+/** Extracts assistant text content from a transcript JSON entry. */
 function extractAssistantTextFromEntry(entry) {
   if (!entry || typeof entry !== "object") {
     return "";
@@ -109,7 +109,7 @@ function extractAssistantTextFromEntry(entry) {
   return "";
 }
 
-/** Безопасно считывает последний ответ ассистента из input или файла транскрипта. */
+/** Reads the latest assistant response from the hook payload or trailing transcript chunk. */
 function extractLastAssistantMessage(input = {}) {
   const direct = input.lastAssistantMessage ?? input.last_assistant_message;
   if (typeof direct === "string" && direct.trim()) {
@@ -144,7 +144,7 @@ function extractLastAssistantMessage(input = {}) {
           return text;
         }
       } catch {
-        // Пропускаем неполную первую строку при чтении хвоста файла или повреждённые строки.
+        // Ignore a truncated leading line from the tail slice or malformed JSON lines.
       }
     }
   } catch {
@@ -154,7 +154,7 @@ function extractLastAssistantMessage(input = {}) {
   return "";
 }
 
-/** Формирует промпт для stop-gate ревью на основе шаблона и последнего ответа агента. */
+/** Builds the stop-gate review prompt from the template and previous assistant response. */
 function buildStopReviewPrompt(input = {}) {
   const lastAssistantMessage = extractLastAssistantMessage(input);
   const template = loadPromptTemplate(ROOT_DIR, "stop-review-gate");
@@ -166,7 +166,7 @@ function buildStopReviewPrompt(input = {}) {
   });
 }
 
-/** Проверяет доступность Codex CLI и формирует диагностику, если он не настроен. */
+/** Builds a setup diagnostic note when Codex CLI is unavailable for the review gate. */
 function buildSetupNote(cwd) {
   const availability = getCodexAvailability(cwd);
   if (availability.available) {
@@ -177,7 +177,7 @@ function buildSetupNote(cwd) {
   return `Codex is not set up for the review gate.${detail} Run /codex-setup.`;
 }
 
-/** Разбирает строгий формат ответа ALLOW:/BLOCK: от Codex stop-gate. */
+/** Parses the strict ALLOW:/BLOCK: response returned by the stop-gate review. */
 function parseStopReviewOutput(rawOutput) {
   const text = String(rawOutput ?? "").trim();
   if (!text) {
@@ -207,7 +207,7 @@ function parseStopReviewOutput(rawOutput) {
   };
 }
 
-/** Запускает синхронную проверку Codex перед завершением хода агента. */
+/** Runs the synchronous Codex review task before allowing the agent turn to stop. */
 function runStopReview(cwd, input = {}) {
   const scriptPath = path.join(SCRIPT_DIR, "codex-companion.mjs");
   const prompt = buildStopReviewPrompt(input);
@@ -253,7 +253,7 @@ function runStopReview(cwd, input = {}) {
   }
 }
 
-/** Проверяет, следует ли пропустить stop-review-gate из-за причины завершения или защиты от зацикливания. */
+/** Checks whether to skip the stop review gate due to termination reason or continuation cap. */
 function shouldSkipStopReview(input = {}) {
   if (typeof input.terminationReason === "string" && input.terminationReason && input.terminationReason !== "NO_TOOL_CALL") {
     return true;
@@ -269,7 +269,7 @@ function shouldSkipStopReview(input = {}) {
   return false;
 }
 
-/** Основная точка входа Stop-хука Antigravity. */
+/** Entrypoint for the Antigravity Stop review gate hook. */
 function main() {
   const input = readHookInput();
   const cwd = resolveHookCwd(input);

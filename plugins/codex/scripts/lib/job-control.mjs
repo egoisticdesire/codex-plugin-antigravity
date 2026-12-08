@@ -13,12 +13,12 @@ export function sortJobsNewestFirst(jobs) {
   return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
 }
 
-/** Определяет идентификатор текущей сессии из параметров вызова или окружения. */
+/** Resolves the active session identifier from explicit options or environment. */
 function getCurrentSessionId(options = {}) {
   return options.sessionId ?? options.env?.[SESSION_ID_ENV] ?? process.env[SESSION_ID_ENV] ?? null;
 }
 
-/** Фильтрует список заданий по активной сессии, если идентификатор сессии задан. */
+/** Filters jobs by the active session identifier when one is present. */
 function filterJobsForCurrentSession(jobs, options = {}) {
   const sessionId = getCurrentSessionId(options);
   if (!sessionId) {
@@ -256,7 +256,7 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   };
 }
 
-/** Находит завершённое задание для получения результата с учётом фильтра сессии. */
+/** Finds a completed job eligible for result inspection within the session scope. */
 export function resolveResultJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(

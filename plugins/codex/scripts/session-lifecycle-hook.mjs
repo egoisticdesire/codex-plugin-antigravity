@@ -14,15 +14,14 @@ import {
   teardownBrokerSession,
   waitForBrokerEndpoint
 } from "./lib/broker-lifecycle.mjs";
-import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { terminateProcessTree } from "./lib/process.mjs";
-import { loadState, resolvePluginDataDir, resolveStateFile, saveState } from "./lib/state.mjs";
+import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 const STALE_BROKER_PROBE_TIMEOUT_MS = 150;
 
-/** Считывает входной JSON-контекст хука из stdin. */
+/** Reads the JSON hook payload from stdin. */
 function readHookInput() {
   const raw = fs.readFileSync(0, "utf8").trim();
   if (!raw) {
@@ -31,20 +30,7 @@ function readHookInput() {
   return JSON.parse(raw);
 }
 
-/** Экранирует значение переменной окружения для shell-файла экспорта. */
-function shellEscape(value) {
-  return `'${String(value).replace(/'/g, `'\"'\"'`)}'`;
-}
-
-/** Добавляет экспорт переменной в CLAUDE_ENV_FILE при его наличии (совместимость). */
-function appendEnvVar(name, value) {
-  if (!process.env.CLAUDE_ENV_FILE || value == null || value === "") {
-    return;
-  }
-  fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
-}
-
-/** Возвращает уникальный список рабочих каталогов из входных данных хука. */
+/** Collects deduplicated workspace paths from the hook payload. */
 function collectHookWorkspaces(input = {}) {
   const paths = new Set();
   if (typeof input.cwd === "string" && input.cwd.trim()) {
@@ -63,7 +49,7 @@ function collectHookWorkspaces(input = {}) {
   return [...paths];
 }
 
-/** Удаляет устаревший или недоступный сокет брокера Codex, не затрагивая живые брокеры. */
+/** Cleans up stale or unreachable Codex broker sockets without disturbing live brokers. */
 async function cleanupStaleBrokerSession(cwd) {
   const brokerSession = loadBrokerSession(cwd);
   if (!brokerSession) {
@@ -88,7 +74,7 @@ async function cleanupStaleBrokerSession(cwd) {
   clearBrokerSession(cwd);
 }
 
-/** Останавливает и удаляет задания указанной завершающейся сессии. */
+/** Terminates active jobs and removes tracked state belonging to the ending session. */
 function cleanupSessionJobs(cwd, sessionId) {
   if (!cwd || !sessionId) {
     return;
@@ -124,26 +110,14 @@ function cleanupSessionJobs(cwd, sessionId) {
   });
 }
 
-/** Обрабатывает событие SessionStart для Antigravity и legacy-окружения. */
+/** Handles SessionStart by cleaning up stale broker sockets. */
 async function handleSessionStart(input) {
-  const sessionId = input.conversationId || input.session_id || null;
-  const transcriptPath = input.transcriptPath || input.transcript_path || null;
-  const pluginDataDir = resolvePluginDataDir();
-
-  appendEnvVar(SESSION_ID_ENV, sessionId);
-  appendEnvVar(TRANSCRIPT_PATH_ENV, transcriptPath);
-  if (process.env.CLAUDE_PLUGIN_DATA) {
-    appendEnvVar("CLAUDE_PLUGIN_DATA", process.env.CLAUDE_PLUGIN_DATA);
-  } else if (pluginDataDir) {
-    appendEnvVar("PLUGIN_DATA", pluginDataDir);
-  }
-
   for (const workspace of collectHookWorkspaces(input)) {
     await cleanupStaleBrokerSession(workspace);
   }
 }
 
-/** Обрабатывает событие SessionEnd для очистки фоновых процессов и заданий. */
+/** Handles SessionEnd by cleaning up session jobs and tearing down the broker. */
 async function handleSessionEnd(input) {
   const cwd = collectHookWorkspaces(input)[0];
   const brokerSession =
@@ -178,7 +152,7 @@ async function handleSessionEnd(input) {
   clearBrokerSession(cwd);
 }
 
-/** Точка входа lifecycle-хука плагина. */
+/** Entrypoint for the session lifecycle hook. */
 async function main() {
   const input = readHookInput();
   const eventName = process.argv[2] ?? input.hookEventName ?? input.hook_event_name ?? "";

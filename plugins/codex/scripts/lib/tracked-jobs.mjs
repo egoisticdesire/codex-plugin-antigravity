@@ -58,7 +58,7 @@ export function createJobLogFile(workspaceRoot, jobId, title) {
   return logFile;
 }
 
-/** Создаёт запись о фоновом или синхронном задании с явным или окруженческим sessionId. */
+/** Creates a job metadata record stamped with the resolved session identifier. */
 export function createJobRecord(base, options = {}) {
   const env = options.env ?? process.env;
   const sessionId = options.sessionId ?? env[options.sessionIdEnv ?? SESSION_ID_ENV];

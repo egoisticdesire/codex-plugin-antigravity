@@ -12,7 +12,7 @@ import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MCP_SERVER = path.join(ROOT, "plugins", "codex", "scripts", "mcp-server.mjs");
 
-/** Запускает MCP-сервер поверх stdio и предоставляет JSON-RPC клиент для тестов. */
+/** Starts the MCP server over stdio and returns a JSON-RPC client for tests. */
 function startMcpHarness(env, cwd = ROOT) {
   const child = spawn(process.execPath, [MCP_SERVER], {
     cwd,
@@ -144,7 +144,7 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
     ]
   );
 
-  // Проверка codex_setup.
+  // Verify codex_setup.
   const setupRes = await harness.request("tools/call", {
     name: "codex_setup",
     arguments: { cwd: repo }
@@ -152,7 +152,7 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
   assert.equal(setupRes.result.isError, false);
   assert.match(setupRes.result.content[0].text, /Status: ready/);
 
-  // Проверка foreground review + progress notifications.
+  // Verify foreground review and progress notifications.
   const reviewRes = await harness.request("tools/call", {
     name: "codex_review",
     arguments: { cwd: repo },
@@ -167,7 +167,7 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
     true
   );
 
-  // Проверка adversarial review.
+  // Verify adversarial review.
   const advRes = await harness.request("tools/call", {
     name: "codex_adversarial_review",
     arguments: { cwd: repo, focus: "check empty state" }
@@ -175,7 +175,7 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
   assert.equal(advRes.result.isError, false);
   assert.match(advRes.result.content[0].text, /Missing empty-state guard/);
 
-  // Проверка codex_task с read-only, затем с write, затем с явным threadId и resumeLast.
+  // Verify codex_task in read-only mode, write mode, explicit threadId, and resumeLast.
   const task1 = await harness.request("tools/call", {
     name: "codex_task",
     arguments: { cwd: repo, prompt: "read-only diagnosis", sessionId: "mcp-sess-1" }
@@ -216,7 +216,7 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
   assert.equal(resumeLast.result.isError, false);
   assert.match(resumeLast.result.content[0].text, /Resumed the prior run/);
 
-  // Неизвестный инструмент и невалидные аргументы возвращают ошибки без падения сервера.
+  // Unknown tools and invalid arguments return errors without crashing the server.
   const unknownTool = await harness.request("tools/call", {
     name: "codex_nonexistent",
     arguments: { cwd: repo }
@@ -233,7 +233,7 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
   const stillAlive = await harness.request("ping");
   assert.deepEqual(stillAlive.result, {});
 
-  // Закрытие stdin должно завершить брокер и сам MCP-сервер с кодом 0.
+  // Closing stdin should shut down the broker and exit the MCP server cleanly with code 0.
   const exit = await harness.close();
   assert.equal(exit.code, 0, harness.getStderr());
   assert.equal(loadBrokerSession(repo), null);
@@ -263,7 +263,7 @@ test("mcp-server handles background review and concurrent codex_status/codex_can
   });
   harness.notify("notifications/initialized", {});
 
-  // Фоновый review через MCP должен вернуть jobId и затем успешно завершиться.
+  // Background review over MCP should return a jobId and finish cleanly.
   const bgReview = await harness.request("tools/call", {
     name: "codex_review",
     arguments: { cwd: repo, background: true, sessionId: "mcp-bg" }
@@ -286,7 +286,7 @@ test("mcp-server handles background review and concurrent codex_status/codex_can
   assert.equal(bgResult.result.isError, false);
   assert.match(bgResult.result.content[0].text, /No material issues found/);
 
-  // Фоновая медленная задача + конкурентный status и cancel.
+  // Slow background task with concurrent status polling and cancellation.
   const slowBgTask = await harness.request("tools/call", {
     name: "codex_task",
     arguments: { cwd: repo, prompt: "slow work", background: true, sessionId: "mcp-bg" }
@@ -294,7 +294,7 @@ test("mcp-server handles background review and concurrent codex_status/codex_can
   const slowJobId = slowBgTask.result.content[0].text.match(/(task-[a-z0-9-]+)/)?.[1];
   assert.ok(slowJobId);
 
-  // Ожидание перехода задачи в running или queued, а также параллельная проверка ping / status.
+  // Wait for the task to enter queued or running state while verifying concurrent ping and status calls.
   const [statusDuring, pingDuring] = await Promise.all([
     harness.request("tools/call", {
       name: "codex_status",

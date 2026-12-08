@@ -5,7 +5,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { makeTempDir } from "./helpers.mjs";
-import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/codex/scripts/lib/state.mjs";
+import {
+  resolveJobFile,
+  resolveJobLogFile,
+  resolveJobsDir,
+  resolveStateDir,
+  resolveStateFile,
+  saveState,
+  writeJobFile
+} from "../plugins/codex/scripts/lib/state.mjs";
 
 test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   const workspace = makeTempDir();
@@ -16,11 +24,11 @@ test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   assert.match(stateDir, new RegExp(`^${os.tmpdir().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
 });
 
-test("resolveStateDir uses CLAUDE_PLUGIN_DATA when it is provided", () => {
+test("resolveStateDir uses CODEX_PLUGIN_DATA when it is provided", () => {
   const workspace = makeTempDir();
   const pluginDataDir = makeTempDir();
-  const previousPluginDataDir = process.env.CLAUDE_PLUGIN_DATA;
-  process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
+  const previousPluginDataDir = process.env.CODEX_PLUGIN_DATA;
+  process.env.CODEX_PLUGIN_DATA = pluginDataDir;
 
   try {
     const stateDir = resolveStateDir(workspace);
@@ -33,21 +41,21 @@ test("resolveStateDir uses CLAUDE_PLUGIN_DATA when it is provided", () => {
     );
   } finally {
     if (previousPluginDataDir == null) {
-      delete process.env.CLAUDE_PLUGIN_DATA;
+      delete process.env.CODEX_PLUGIN_DATA;
     } else {
-      process.env.CLAUDE_PLUGIN_DATA = previousPluginDataDir;
+      process.env.CODEX_PLUGIN_DATA = previousPluginDataDir;
     }
   }
 });
 
-test("resolveStateDir prefers PLUGIN_DATA over CLAUDE_PLUGIN_DATA", () => {
+test("resolveStateDir prefers PLUGIN_DATA over CODEX_PLUGIN_DATA", () => {
   const workspace = makeTempDir();
   const antigravityDataDir = makeTempDir();
-  const legacyDataDir = makeTempDir();
+  const codexDataDir = makeTempDir();
   const previousPluginData = process.env.PLUGIN_DATA;
-  const previousClaudeData = process.env.CLAUDE_PLUGIN_DATA;
+  const previousCodexData = process.env.CODEX_PLUGIN_DATA;
   process.env.PLUGIN_DATA = antigravityDataDir;
-  process.env.CLAUDE_PLUGIN_DATA = legacyDataDir;
+  process.env.CODEX_PLUGIN_DATA = codexDataDir;
 
   try {
     const stateDir = resolveStateDir(workspace);
@@ -58,10 +66,10 @@ test("resolveStateDir prefers PLUGIN_DATA over CLAUDE_PLUGIN_DATA", () => {
     } else {
       process.env.PLUGIN_DATA = previousPluginData;
     }
-    if (previousClaudeData == null) {
-      delete process.env.CLAUDE_PLUGIN_DATA;
+    if (previousCodexData == null) {
+      delete process.env.CODEX_PLUGIN_DATA;
     } else {
-      process.env.CLAUDE_PLUGIN_DATA = previousClaudeData;
+      process.env.CODEX_PLUGIN_DATA = previousCodexData;
     }
   }
 });
@@ -127,5 +135,33 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
     Array.from({ length: 50 }, (_, index) => `job-${index + 1}`)
       .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
       .sort()
+  );
+});
+
+test("saveState and writeJobFile persist valid JSON without leaving temp files", () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  const jobsDir = resolveJobsDir(workspace);
+  const jobId = "job-atomic-test";
+
+  saveState(workspace, {
+    version: 1,
+    config: { stopReviewGate: true },
+    jobs: [{ id: jobId, status: "queued", updatedAt: "2026-12-08T10:00:00.000Z" }]
+  });
+  const jobFile = writeJobFile(workspace, jobId, { id: jobId, status: "queued" });
+
+  const statePayload = JSON.parse(fs.readFileSync(resolveStateFile(workspace), "utf8"));
+  const jobPayload = JSON.parse(fs.readFileSync(jobFile, "utf8"));
+  assert.equal(statePayload.config.stopReviewGate, true);
+  assert.equal(statePayload.jobs[0].id, jobId);
+  assert.equal(jobPayload.status, "queued");
+  assert.equal(
+    fs.readdirSync(stateDir).some((entry) => entry.endsWith(".tmp")),
+    false
+  );
+  assert.equal(
+    fs.readdirSync(jobsDir).some((entry) => entry.endsWith(".tmp")),
+    false
   );
 });

@@ -14,7 +14,7 @@ const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact
 const DEFAULT_BROKER_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const BROKER_IDLE_TIMEOUT_ENV = "CODEX_COMPANION_BROKER_IDLE_MS";
 
-/** Вычисляет таймаут простоя брокера в миллисекундах или null, если автозавершение отключено. */
+/** Resolves the broker idle shutdown timeout in milliseconds, or null when disabled. */
 function resolveBrokerIdleTimeoutMs(rawValue = process.env[BROKER_IDLE_TIMEOUT_ENV]) {
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
     return DEFAULT_BROKER_IDLE_TIMEOUT_MS;
@@ -89,7 +89,7 @@ async function main() {
   let shuttingDown = false;
   const sockets = new Set();
 
-  /** Сбрасывает или запускает таймер завершения брокера при отсутствии активных клиентов. */
+  /** Resets or arms the idle shutdown timer when no active clients remain. */
   function refreshIdleTimer() {
     if (idleTimer) {
       clearTimeout(idleTimer);

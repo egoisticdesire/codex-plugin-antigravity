@@ -302,7 +302,7 @@ const TOOL_DEFINITIONS = [
 
 const TOOL_BY_NAME = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
 
-/** Отправляет JSON-RPC сообщение в stdout в формате NDJSON. */
+/** Writes a JSON-RPC message to stdout using newline-delimited framing. */
 function writeJsonRpc(message) {
   if (process.stdout.writableEnded) {
     return;
@@ -310,23 +310,23 @@ function writeJsonRpc(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 }
 
-/** Отправляет успешный JSON-RPC ответ. */
+/** Sends a successful JSON-RPC response. */
 function sendResult(id, result) {
   writeJsonRpc({ jsonrpc: "2.0", id, result });
 }
 
-/** Отправляет JSON-RPC ошибку. */
+/** Sends a JSON-RPC error response. */
 function sendError(id, code, message, data = undefined) {
   const error = data === undefined ? { code, message } : { code, message, data };
   writeJsonRpc({ jsonrpc: "2.0", id, error });
 }
 
-/** Записывает диагностическое сообщение в stderr, не затрагивая JSON-RPC канал stdout. */
+/** Logs diagnostic messages to stderr without interfering with stdout JSON-RPC framing. */
 function logDiagnostic(message) {
   process.stderr.write(`[codex-mcp] ${message}\n`);
 }
 
-/** Проверяет аргументы вызова инструмента по его JSON Schema перед выполнением. */
+/** Validates tool call arguments against the tool's JSON Schema before execution. */
 function validateToolArguments(tool, rawArgs) {
   const args = rawArgs === undefined ? {} : rawArgs;
   if (!args || typeof args !== "object" || Array.isArray(args)) {
@@ -374,7 +374,7 @@ function validateToolArguments(tool, rawArgs) {
   return args;
 }
 
-/** Добавляет компактную сводку треда и затронутых файлов к текстовому ответу `codex_task`. */
+/** Appends compact thread and modified-file metadata to the codex_task response text. */
 function formatTaskToolText(result) {
   const baseText = result.rendered.trimEnd();
   if (!result.threadId) {
@@ -392,7 +392,7 @@ function formatTaskToolText(result) {
   return `${baseText}\n\n---\n${footer.join("\n")}\n`;
 }
 
-/** Создаёт обработчик прогресса и периодический heartbeat для длительных вызовов MCP. */
+/** Creates a progress reporter with periodic heartbeats for long-running MCP tool calls. */
 function createMcpProgressSession(progressToken) {
   if (progressToken === undefined || progressToken === null) {
     return {
@@ -440,7 +440,7 @@ function createMcpProgressSession(progressToken) {
   };
 }
 
-/** Запускает основной обработчик MCP-сервера поверх stdin/stdout. */
+/** Starts the MCP server request loop over stdio. */
 function startServer() {
   const trackedWorkspaceCwds = new Set();
   const activeCalls = new Set();
@@ -457,7 +457,7 @@ function startServer() {
     trackedWorkspaceCwds.add(resolveWorkspaceRoot(resolved));
   }
 
-  /** Выполняет вызов конкретного MCP-инструмента и формирует текстовый результат. */
+  /** Dispatches a single MCP tool invocation and formats its response. */
   async function executeTool(toolName, args, progressToken) {
     trackWorkspace(args.cwd);
     const progressSession = createMcpProgressSession(progressToken);
@@ -598,7 +598,7 @@ function startServer() {
     }
   }
 
-  /** Корректно останавливает все активные брокеры Codex для посещённых рабочих каталогов. */
+  /** Gracefully stops active Codex brokers for all workspaces touched during this session. */
   async function shutdownBrokers() {
     for (const cwd of trackedWorkspaceCwds) {
       const session = loadBrokerSession(cwd);
@@ -645,7 +645,7 @@ function startServer() {
     await shutdownAndExit(0);
   }
 
-  /** Обрабатывает одиночный входящий JSON-RPC запрос или уведомление. */
+  /** Handles a single incoming JSON-RPC request or notification message. */
   async function handleMessage(message) {
     if (!message || typeof message !== "object" || Array.isArray(message)) {
       sendError(null, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request.");
@@ -661,7 +661,7 @@ function startServer() {
       return;
     }
 
-    // Уведомления без id не требуют ответа.
+    // Notifications without an id do not expect a response.
     if (!hasId) {
       return;
     }

@@ -13,14 +13,12 @@ import {
   getCodexAuthStatus,
   getCodexAvailability,
   getSessionRuntimeStatus,
-  importExternalAgentSession,
   interruptAppServerTurn,
   parseStructuredOutput,
   readOutputSchema,
   runAppServerReview,
   runAppServerTurn
 } from "./codex.mjs";
-import { resolveClaudeSessionPath } from "./claude-session-transfer.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./git.mjs";
 import {
   buildSingleJobSnapshot,
@@ -47,6 +45,7 @@ import {
   getConfig,
   listJobs,
   setConfig,
+  updateState,
   upsertJob,
   writeJobFile
 } from "./state.mjs";
@@ -75,7 +74,7 @@ export const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "mediu
 export const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
 export const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous agent turn.";
 
-/** Приводит имя запрошенной модели с учётом поддерживаемых алиасов. */
+/** Resolves a requested model name, expanding supported aliases. */
 export function normalizeRequestedModel(model) {
   if (model == null) {
     return null;
@@ -87,7 +86,7 @@ export function normalizeRequestedModel(model) {
   return MODEL_ALIASES.get(normalized.toLowerCase()) ?? normalized;
 }
 
-/** Проверяет и нормализует уровень рассуждений Codex. */
+/** Validates and normalizes the requested Codex reasoning effort level. */
 export function normalizeReasoningEffort(effort) {
   if (effort == null) {
     return null;
@@ -104,12 +103,12 @@ export function normalizeReasoningEffort(effort) {
   return normalized;
 }
 
-/** Приводит рабочий каталог к абсолютному пути относительно процесса. */
+/** Resolves a command working directory path relative to the current process. */
 export function resolveCommandCwd(cwd) {
   return cwd ? path.resolve(process.cwd(), cwd) : process.cwd();
 }
 
-/** Определяет корень рабочего пространства или Git-репозитория. */
+/** Resolves the workspace or repository root directory. */
 export function resolveCommandWorkspace(cwd) {
   return resolveWorkspaceRoot(resolveCommandCwd(cwd));
 }
@@ -175,7 +174,7 @@ function composeProgress(trackedProgress, externalOnProgress) {
   };
 }
 
-/** Проверяет доступность локального Codex CLI и при необходимости прерывает выполнение с подсказкой. */
+/** Ensures the local Codex CLI is available or throws an actionable setup error. */
 function ensureCodexAvailable(cwd) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
@@ -308,17 +307,26 @@ function enqueueBackgroundJob(cwd, job, workerSubcommand, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  const child = spawnDetachedWorker(cwd, workerSubcommand, job.id);
   const queuedRecord = {
     ...job,
     status: "queued",
     phase: "queued",
-    pid: child.pid ?? null,
+    pid: null,
     logFile,
     request
   };
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
   upsertJob(job.workspaceRoot, queuedRecord);
+
+  const child = spawnDetachedWorker(cwd, workerSubcommand, job.id);
+  if (child.pid != null) {
+    updateState(job.workspaceRoot, (state) => {
+      const targetJob = state.jobs.find((entry) => entry.id === job.id);
+      if (targetJob && targetJob.status === "queued" && targetJob.pid == null) {
+        targetJob.pid = child.pid;
+      }
+    });
+  }
 
   const payload = {
     jobId: job.id,
@@ -593,16 +601,7 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   };
 }
 
-function renderTransferResult(payload) {
-  const lines = [
-    "Transferred the Claude session into a Codex thread with visible turn history.",
-    `Codex session ID: ${payload.threadId}`,
-    `Resume in Codex: ${payload.resumeCommand}`
-  ];
-  return `${lines.join("\n")}\n`;
-}
-
-/** Проверяет готовность Codex CLI/авторизации и управляет флагом stop-review-gate. */
+/** Checks local Codex CLI/auth readiness and toggles the stop review gate setting. */
 export async function runSetup({
   cwd: rawCwd = null,
   enableReviewGate = false,
@@ -631,7 +630,7 @@ export async function runSetup({
   };
 }
 
-/** Запускает обычное или adversarial-ревью Codex в основном или фоновом режиме. */
+/** Runs a standard or adversarial Codex review synchronously or in the background. */
 export async function runReview({
   cwd: rawCwd = null,
   base = null,
@@ -711,7 +710,7 @@ export async function runReview({
   };
 }
 
-/** Выполняет задачу или консультацию Codex в read-only или write-режиме (синхронно или в фоне). */
+/** Executes a read-only or write-capable Codex task synchronously or in the background. */
 export async function runTask({
   cwd: rawCwd = null,
   prompt = "",
@@ -812,7 +811,7 @@ export async function runTask({
   };
 }
 
-/** Ищет последнюю доступную для продолжения задачу Codex в текущей сессии или репозитории. */
+/** Looks up the latest resumable Codex task thread for the current session or repository. */
 export function getResumeCandidate({ cwd: rawCwd = null, sessionId = null } = {}) {
   const cwd = resolveCommandCwd(rawCwd);
   const workspaceRoot = resolveWorkspaceRoot(cwd);
@@ -844,7 +843,7 @@ export function getResumeCandidate({ cwd: rawCwd = null, sessionId = null } = {}
   return { payload, rendered };
 }
 
-/** Возвращает сводку состояния заданий Codex или статус конкретного задания с ожиданием. */
+/** Returns a job summary or polls a single Codex job until completion or timeout. */
 export async function getStatus({
   cwd: rawCwd = null,
   jobId = "",
@@ -880,7 +879,7 @@ export async function getStatus({
   };
 }
 
-/** Возвращает сохранённый итоговый вывод завершённого задания Codex. */
+/** Returns the stored output for a finished Codex job. */
 export function getResult({ cwd: rawCwd = null, jobId = "", sessionId = null } = {}) {
   const cwd = resolveCommandCwd(rawCwd);
   const reference = String(jobId ?? "").trim();
@@ -898,7 +897,7 @@ export function getResult({ cwd: rawCwd = null, jobId = "", sessionId = null } =
   };
 }
 
-/** Прерывает активное фоновое задание Codex и помечает его отменённым. */
+/** Cancels an active background Codex job and marks its state cancelled. */
 export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = null } = {}) {
   const cwd = resolveCommandCwd(rawCwd);
   const reference = String(jobId ?? "").trim();
@@ -961,24 +960,6 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
   };
 }
 
-/** Импортирует сохранённую JSONL-сессию Claude Code в тред Codex. */
-export async function runTransfer({ cwd: rawCwd = null, source = null } = {}) {
-  const cwd = resolveCommandCwd(rawCwd);
-  const sourcePath = resolveClaudeSessionPath(cwd, { source });
-  const result = await importExternalAgentSession(cwd, { sourcePath });
-  const payload = {
-    threadId: result.threadId,
-    resumeCommand: `codex resume ${result.threadId}`,
-    sourcePath,
-    sessionId: path.basename(sourcePath, ".jsonl")
-  };
-
-  return {
-    payload,
-    rendered: renderTransferResult(payload)
-  };
-}
-
 async function runStoredWorker(rawCwd, jobId, executor) {
   if (!jobId) {
     throw new Error("Missing required --job-id for background worker.");
@@ -1021,12 +1002,12 @@ async function runStoredWorker(rawCwd, jobId, executor) {
   );
 }
 
-/** Запускает отложенную фоновую задачу Codex внутри отдельного worker-процесса. */
+/** Executes a queued background Codex task inside a detached worker process. */
 export async function runTaskWorker({ cwd = null, jobId } = {}) {
   await runStoredWorker(cwd, jobId, executeTaskRun);
 }
 
-/** Запускает отложенное фоновое ревью Codex внутри отдельного worker-процесса. */
+/** Executes a queued background Codex review inside a detached worker process. */
 export async function runReviewWorker({ cwd = null, jobId } = {}) {
   await runStoredWorker(cwd, jobId, executeReviewRun);
 }
