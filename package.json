@@ -1,6 +1,6 @@
 {
   "name": "codex-plugin-antigravity",
-  "version": "1.0.6",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Unofficial Antigravity adaptation of openai/codex-plugin-cc: use Codex from Antigravity to review code or delegate tasks.",
