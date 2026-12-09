@@ -57,7 +57,7 @@ function normalizeArgv(argv) {
     if (!raw || !raw.trim()) {
       return [];
     }
-    if (/^\s*-/.test(raw)) {
+    if (/^\s*(?:--[A-Za-z]|-[A-Za-z](?:\s|=|$))/.test(raw)) {
       return splitRawArgumentString(raw);
     }
   }
@@ -165,29 +165,31 @@ async function handleTask(argv, signal) {
 }
 
 /** Handles the detached `task-worker` background entrypoint. */
-async function handleTaskWorker(argv) {
+async function handleTaskWorker(argv, signal = null) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "job-id"]
   });
   await runTaskWorker({
     cwd: options.cwd,
-    jobId: options["job-id"]
+    jobId: options["job-id"],
+    signal
   });
 }
 
 /** Handles the detached `review-worker` background entrypoint. */
-async function handleReviewWorker(argv) {
+async function handleReviewWorker(argv, signal = null) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "job-id"]
   });
   await runReviewWorker({
     cwd: options.cwd,
-    jobId: options["job-id"]
+    jobId: options["job-id"],
+    signal
   });
 }
 
 /** Handles the `status` subcommand. */
-async function handleStatus(argv) {
+async function handleStatus(argv, signal = null) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd", "timeout-ms", "poll-interval-ms"],
     booleanOptions: ["json", "all", "wait"]
@@ -199,7 +201,8 @@ async function handleStatus(argv) {
     all: Boolean(options.all),
     wait: Boolean(options.wait),
     timeoutMs: options["timeout-ms"],
-    pollIntervalMs: options["poll-interval-ms"]
+    pollIntervalMs: options["poll-interval-ms"],
+    signal
   });
   outputCommandResult(result.payload, result.rendered, options.json);
 }
@@ -281,13 +284,13 @@ async function main() {
         await handleTask(argv, runController.signal);
         break;
       case "task-worker":
-        await handleTaskWorker(argv);
+        await handleTaskWorker(argv, runController.signal);
         break;
       case "review-worker":
-        await handleReviewWorker(argv);
+        await handleReviewWorker(argv, runController.signal);
         break;
       case "status":
-        await handleStatus(argv);
+        await handleStatus(argv, runController.signal);
         break;
       case "result":
         handleResult(argv);
@@ -310,5 +313,7 @@ async function main() {
 main().catch((error) => {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
+  if (process.exitCode == null || process.exitCode === 0) {
+    process.exitCode = 1;
+  }
 });

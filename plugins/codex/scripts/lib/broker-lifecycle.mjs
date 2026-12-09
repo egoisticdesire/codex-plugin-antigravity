@@ -7,7 +7,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { terminateProcessTree } from "./process.mjs";
+import { getProcessIdentity, isProcessMatchingPattern, terminateProcessTree } from "./process.mjs";
 import {
   assertSafeExistingDir,
   assertSafeExistingFile,
@@ -27,21 +27,29 @@ const BROKER_LOCK_FILE = ".broker.lock";
 const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const UNIX_SOCKET_PATH_SAFE_MAX_BYTES = 96;
-const BROKER_LOCK_TIMEOUT_MS = 4000;
+const BROKER_LOCK_TIMEOUT_MS = 10000;
 const BROKER_LOCK_STALE_MS = 3000;
 const BROKER_LOCK_BACKOFF_MS = 25;
+const WINDOWS_BUSY_UNLINK_CODES = new Set(["EBUSY", "EPERM"]);
+const BROKER_SCRIPT_PATTERN = /app-server-broker\.mjs/;
 const inProcessBrokerQueues = new Map();
 
-function unlinkIfExists(filePath) {
+/** Unlinks a broker runtime file if present, tolerating Windows open-handle locks. */
+export function unlinkIfExists(filePath, platform = process.platform) {
   if (!filePath) {
     return;
   }
   try {
     fs.unlinkSync(filePath);
   } catch (error) {
-    if (error?.code !== "ENOENT") {
-      throw error;
+    const code = error && "code" in error ? error.code : null;
+    if (code === "ENOENT") {
+      return;
     }
+    if (platform === "win32" && typeof code === "string" && WINDOWS_BUSY_UNLINK_CODES.has(code)) {
+      return;
+    }
+    throw error;
   }
 }
 
@@ -133,12 +141,21 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
   return (await probeBrokerEndpoint(endpoint, timeoutMs)) === "ready";
 }
 
+/**
+ * Sends broker/shutdown to a running broker endpoint and reports delivery, connection, or permission denial.
+ *
+ * @param {string} endpoint
+ * @param {number} [timeoutMs=1500]
+ * @returns {Promise<{ sent: boolean, permissionDenied: boolean, connected: boolean }>}
+ */
 export async function sendBrokerShutdown(endpoint, timeoutMs = 1500) {
-  await new Promise((resolve) => {
+  return await new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
     let settled = false;
+    let connected = false;
+    let wroteShutdown = false;
     let timer = null;
-    const finish = () => {
+    const finish = (outcome) => {
       if (settled) {
         return;
       }
@@ -147,23 +164,34 @@ export async function sendBrokerShutdown(endpoint, timeoutMs = 1500) {
         clearTimeout(timer);
         timer = null;
       }
-      resolve();
+      resolve(outcome);
     };
     timer = setTimeout(() => {
       socket.destroy();
-      finish();
+      finish({ sent: false, permissionDenied: false, connected });
     }, timeoutMs);
     timer.unref?.();
     socket.setEncoding("utf8");
     socket.on("connect", () => {
+      connected = true;
       socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
+      wroteShutdown = true;
     });
     socket.on("data", () => {
       socket.end();
-      finish();
+      finish({ sent: true, permissionDenied: false, connected });
     });
-    socket.on("error", finish);
-    socket.on("close", finish);
+    socket.on("error", (error) => {
+      const code = error && "code" in error ? error.code : null;
+      if (code === "EPERM" || code === "EACCES") {
+        finish({ sent: false, permissionDenied: true, connected });
+        return;
+      }
+      finish({ sent: wroteShutdown, permissionDenied: false, connected });
+    });
+    socket.on("close", () => {
+      finish({ sent: wroteShutdown, permissionDenied: false, connected });
+    });
   });
 }
 
@@ -203,12 +231,13 @@ export function loadBrokerSession(cwd) {
 
   try {
     const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    if (!parsed || typeof parsed !== "object") {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
     }
-    if (parsed.endpoint) {
-      parseBrokerEndpoint(parsed.endpoint);
+    if (typeof parsed.endpoint !== "string" || !parsed.endpoint.trim()) {
+      return null;
     }
+    parseBrokerEndpoint(parsed.endpoint);
     return parsed;
   } catch {
     return null;
@@ -234,6 +263,16 @@ export function clearBrokerSessionIfMatching(cwd, endpoint) {
   if (current?.endpoint === endpoint) {
     clearBrokerSession(cwd);
   }
+}
+
+/** Acquires the broker lock before clearing matching broker metadata so concurrent registration is preserved. */
+export async function clearBrokerSessionIfMatchingLocked(cwd, endpoint) {
+  if (!endpoint) {
+    return;
+  }
+  await withBrokerLock(cwd, async () => {
+    clearBrokerSessionIfMatching(cwd, endpoint);
+  });
 }
 
 /** Runs an asynchronous broker lifecycle operation under an in-process and cross-process lock. */
@@ -303,6 +342,9 @@ export async function ensureBrokerSession(cwd, options = {}) {
   return withBrokerLock(cwd, async () => {
     const killProcess = options.killProcess ?? terminateProcessTree;
     const existing = loadBrokerSession(cwd);
+    if (!existing && fs.existsSync(resolveBrokerStateFile(cwd))) {
+      clearBrokerSession(cwd);
+    }
     if (existing) {
       const probeStatus = existing.endpoint
         ? await probeBrokerEndpoint(existing.endpoint, 150).catch(() => "unreachable")
@@ -320,6 +362,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
         logFile: existing.logFile ?? null,
         sessionDir: existing.sessionDir ?? null,
         pid: existing.pid ?? null,
+        pidStartTime: existing.pidStartTime ?? null,
         killProcess
       });
       clearBrokerSessionIfMatching(cwd, existing.endpoint);
@@ -357,12 +400,14 @@ export async function ensureBrokerSession(cwd, options = {}) {
       return null;
     }
 
+    const pidStartTime = child.pid ? getProcessIdentity(child.pid, { platform: options.platform }) : null;
     const session = {
       endpoint,
       pidFile,
       logFile,
       sessionDir,
-      pid: child.pid ?? null
+      pid: child.pid ?? null,
+      ...(pidStartTime ? { pidStartTime } : {})
     };
     saveBrokerSession(cwd, session);
     return session;
@@ -385,14 +430,19 @@ function resolveVerifiedSessionDir(sessionDir, pidFile, logFile, unixSocketPath)
   }
 }
 
+/** Tears down a broker process (verifying process identity unless forceKill is set) and cleans its session files. */
 export function teardownBrokerSession({
   endpoint = null,
   pidFile,
   logFile,
   sessionDir = null,
   pid = null,
+  pidStartTime = null,
   killProcess = null,
-  forceKill = false
+  forceKill = false,
+  platform = process.platform,
+  isProcessMatchingImpl = isProcessMatchingPattern,
+  getProcessIdentityImpl = getProcessIdentity
 }) {
   let unixTargetPath = null;
   if (endpoint) {
@@ -414,7 +464,25 @@ export function teardownBrokerSession({
       ? unixTargetPath
       : null;
 
-  const allowKill = forceKill || (safePidFile ? pidMatchesActiveBrokerFile(safePidFile, pid) : !pidFile);
+  const pidFileMatches = safePidFile ? pidMatchesActiveBrokerFile(safePidFile, pid) : !pidFile;
+  let allowKill = Boolean(forceKill);
+  if (!allowKill && Number.isInteger(pid) && pid > 1 && killProcess) {
+    if (platform === "win32") {
+      allowKill = false;
+    } else {
+      const matched = isProcessMatchingImpl(pid, BROKER_SCRIPT_PATTERN, { platform });
+      const identityMatches =
+        !pidStartTime || getProcessIdentityImpl(pid, { platform }) === pidStartTime;
+      if (matched === false || !identityMatches) {
+        allowKill = false;
+      } else if (matched === true) {
+        allowKill = pidFileMatches;
+      } else {
+        allowKill = safePidFile ? pidFileMatches : false;
+      }
+    }
+  }
+
   if (Number.isInteger(pid) && pid > 1 && killProcess && allowKill) {
     try {
       killProcess(pid);
@@ -423,9 +491,9 @@ export function teardownBrokerSession({
     }
   }
 
-  unlinkIfExists(safePidFile);
-  unlinkIfExists(safeLogFile);
-  unlinkIfExists(safeSocketPath);
+  unlinkIfExists(safePidFile, platform);
+  unlinkIfExists(safeLogFile, platform);
+  unlinkIfExists(safeSocketPath, platform);
 
   if (verifiedDir) {
     try {

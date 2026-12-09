@@ -79,21 +79,60 @@ export function writeExecutable(filePath, source) {
   fs.writeFileSync(filePath, source, { encoding: "utf8", mode: 0o755 });
 }
 
+/** Looks up PATH case-insensitively on native or plain environment objects. */
+export function getEnvPath(env = process.env) {
+  if (!env || typeof env !== "object") {
+    return "";
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === "path" && typeof value === "string") {
+      return value;
+    }
+  }
+  return typeof env.PATH === "string" ? env.PATH : "";
+}
+
+/** Clones an environment object, removing case-variant path keys before applying PATH and extra vars. */
+export function withEnvPath(nextPath, baseEnv = process.env, extra = {}) {
+  const env = {};
+  for (const [key, value] of Object.entries(baseEnv ?? {})) {
+    if (key.toLowerCase() === "path") {
+      continue;
+    }
+    env[key] = value;
+  }
+  Object.assign(env, extra);
+  env.PATH = nextPath;
+  return env;
+}
+
 export function run(command, args, options = {}) {
-  return spawnSync(command, args, {
+  const executable = command === "node" ? process.execPath : command;
+  return spawnSync(executable, args, {
     cwd: options.cwd,
     env: options.env,
     encoding: "utf8",
     input: options.input,
-    shell: options.shell ?? (process.platform === "win32" && !path.isAbsolute(command)),
+    shell: options.shell ?? false,
     windowsHide: true
   });
 }
 
+/** Runs a synchronous git setup command and throws if it exits non-zero. */
+function runGitSetup(args, cwd) {
+  const result = run("git", args, { cwd });
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    throw new Error(result.stderr || result.stdout || `git ${args.join(" ")} failed`);
+  }
+}
+
 export function initGitRepo(cwd) {
-  run("git", ["init", "-b", "main"], { cwd });
-  run("git", ["config", "user.name", "Codex Plugin Tests"], { cwd });
-  run("git", ["config", "user.email", "tests@example.com"], { cwd });
-  run("git", ["config", "commit.gpgsign", "false"], { cwd });
-  run("git", ["config", "tag.gpgsign", "false"], { cwd });
+  runGitSetup(["init", "-b", "main"], cwd);
+  runGitSetup(["config", "user.name", "Codex Plugin Tests"], cwd);
+  runGitSetup(["config", "user.email", "tests@example.com"], cwd);
+  runGitSetup(["config", "commit.gpgsign", "false"], cwd);
+  runGitSetup(["config", "tag.gpgsign", "false"], cwd);
 }

@@ -3,22 +3,136 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { isProbablyText } from "./fs.mjs";
-import { formatCommandFailure, resolveTrustedCommand, runCommand, runCommandChecked } from "./process.mjs";
+import { formatCommandFailure, runCommand, runCommandChecked } from "./process.mjs";
 
 const MAX_UNTRACKED_BYTES = 24 * 1024;
+const MAX_TOTAL_UNTRACKED_INLINE_FILES = 20;
+const MAX_TOTAL_UNTRACKED_INLINE_BYTES = 128 * 1024;
 const DEFAULT_INLINE_DIFF_MAX_FILES = 2;
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
-const UNTRUSTED_GIT_CONFIG_FLAGS = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+const UNTRUSTED_GIT_CONFIG_FLAGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.untrackedCache=false",
+  "-c",
+  "log.showSignature=false",
+  "-c",
+  "diff.external="
+];
+const DEFAULT_GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+const FILTER_CONFIG_NAME_PATTERN = /^filter\.(.+)\.(?:clean|smudge|process)$/i;
+const FILTER_DRIVER_FORBIDDEN_CHARS = /[\0\r\n]/;
 
-// Git is directly executable on Windows. Resolve from trusted PATH and bypass checkout-controlled hooks.
-function git(cwd, args, options = {}) {
-  const binary = resolveTrustedCommand("git", options.env ?? process.env, cwd);
-  return runCommand(binary, [...UNTRUSTED_GIT_CONFIG_FLAGS, ...args], { cwd, ...options, shell: false });
+/** Builds env GIT_CONFIG_* overrides disabling repo-local filter drivers while keeping trusted global/system filters. */
+function buildGitFilterDisableEnv(cwd, baseEnv) {
+  const effectiveEnv = baseEnv ?? process.env;
+  let hasScope = true;
+  let result = runCommand(
+    "git",
+    ["config", "--show-scope", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"],
+    { cwd, env: effectiveEnv, maxBuffer: DEFAULT_GIT_MAX_BUFFER_BYTES, shell: false }
+  );
+  if (result.status !== 0 && /unknown option|usage:/i.test(result.stderr ?? "")) {
+    hasScope = false;
+    result = runCommand(
+      "git",
+      ["config", "--local", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"],
+      { cwd, env: effectiveEnv, maxBuffer: DEFAULT_GIT_MAX_BUFFER_BYTES, shell: false }
+    );
+  }
+  if (result.error || result.status !== 0 || !result.stdout) {
+    return baseEnv;
+  }
+
+  const drivers = new Set();
+  for (const rawLine of result.stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      continue;
+    }
+    let keyName = trimmed;
+    if (hasScope) {
+      const scopeMatch = /^(\S+)\s+(.+)$/.exec(trimmed);
+      if (!scopeMatch) {
+        continue;
+      }
+      const scope = scopeMatch[1].toLowerCase();
+      if (scope === "global" || scope === "system") {
+        continue;
+      }
+      keyName = scopeMatch[2].trim();
+    }
+    const match = FILTER_CONFIG_NAME_PATTERN.exec(keyName);
+    const driver = match?.[1] ?? "";
+    if (!driver) {
+      continue;
+    }
+    if (FILTER_DRIVER_FORBIDDEN_CHARS.test(driver)) {
+      throw new Error("Refusing to run Git with unsupported local filter driver name.");
+    }
+    drivers.add(driver);
+  }
+
+  if (drivers.size === 0) {
+    return baseEnv;
+  }
+
+  const env = { ...effectiveEnv };
+  const rawCount = env.GIT_CONFIG_COUNT;
+  let count = 0;
+  if (rawCount !== undefined && String(rawCount).trim() !== "") {
+    const parsedCount = Number.parseInt(String(rawCount).trim(), 10);
+    if (!Number.isInteger(parsedCount) || parsedCount < 0) {
+      throw new Error(`Invalid GIT_CONFIG_COUNT value: ${rawCount}`);
+    }
+    count = parsedCount;
+  }
+
+  for (const driver of drivers) {
+    const entries = [
+      [`filter.${driver}.clean`, ""],
+      [`filter.${driver}.smudge`, ""],
+      [`filter.${driver}.process`, ""],
+      [`filter.${driver}.required`, "false"]
+    ];
+    for (const [key, value] of entries) {
+      env[`GIT_CONFIG_KEY_${count}`] = key;
+      env[`GIT_CONFIG_VALUE_${count}`] = value;
+      count += 1;
+    }
+  }
+  env.GIT_CONFIG_COUNT = String(count);
+  return env;
 }
 
+/** Resolves hardened Git CLI flags and environment overrides for the requested subcommand. */
+function buildGitInvocation(cwd, args, options = {}) {
+  const subcommand = args[0];
+  const needsFilterHardening = subcommand === "diff" || subcommand === "status";
+  const env = needsFilterHardening ? buildGitFilterDisableEnv(cwd, options.env) : options.env;
+  return {
+    args: [...UNTRUSTED_GIT_CONFIG_FLAGS, ...args],
+    options: {
+      cwd,
+      maxBuffer: DEFAULT_GIT_MAX_BUFFER_BYTES,
+      ...options,
+      ...(env !== undefined ? { env } : {}),
+      shell: false
+    }
+  };
+}
+
+/** Runs Git via trusted executable resolution without repo-local fsmonitor, untrackedCache, signatures, or local filters. */
+function git(cwd, args, options = {}) {
+  const invocation = buildGitInvocation(cwd, args, options);
+  return runCommand("git", invocation.args, invocation.options);
+}
+
+/** Runs Git via trusted executable resolution and throws on spawn errors or non-zero exit status. */
 function gitChecked(cwd, args, options = {}) {
-  const binary = resolveTrustedCommand("git", options.env ?? process.env, cwd);
-  return runCommandChecked(binary, [...UNTRUSTED_GIT_CONFIG_FLAGS, ...args], { cwd, ...options, shell: false });
+  const invocation = buildGitInvocation(cwd, args, options);
+  return runCommandChecked("git", invocation.args, invocation.options);
 }
 
 function listUniqueFiles(...groups) {
@@ -84,11 +198,30 @@ function buildBranchComparison(cwd, baseRef) {
   };
 }
 
+/** Validates that the workspace directory exists inside a Git repository and returns its top-level root. */
 export function ensureGitRepository(cwd) {
+  if (!cwd || typeof cwd !== "string") {
+    throw new Error("Workspace directory path must be a non-empty string.");
+  }
+  try {
+    if (!fs.statSync(cwd).isDirectory()) {
+      throw new Error(`Workspace directory does not exist: ${cwd}`);
+    }
+  } catch (error) {
+    const code = error && /** @type {NodeJS.ErrnoException} */ (error).code;
+    if (code && code !== "ENOENT" && code !== "ENOTDIR") {
+      throw error;
+    }
+    throw new Error(`Workspace directory does not exist: ${cwd}`);
+  }
+
   const result = git(cwd, ["rev-parse", "--show-toplevel"]);
   const errorCode = result.error && "code" in result.error ? result.error.code : null;
   if (errorCode === "ENOENT") {
     throw new Error("git is not installed. Install Git and retry.");
+  }
+  if (result.error) {
+    throw result.error;
   }
   if (result.status !== 0) {
     throw new Error("This command must run inside a Git repository.");
@@ -105,7 +238,15 @@ export function detectDefaultBranch(cwd) {
   if (symbolic.status === 0) {
     const remoteHead = symbolic.stdout.trim();
     if (remoteHead.startsWith("refs/remotes/origin/")) {
-      return remoteHead.replace("refs/remotes/origin/", "");
+      const candidateBranch = remoteHead.replace("refs/remotes/origin/", "");
+      const local = git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${candidateBranch}`]);
+      if (local.status === 0) {
+        return candidateBranch;
+      }
+      const remote = git(cwd, ["show-ref", "--verify", "--quiet", remoteHead]);
+      if (remote.status === 0) {
+        return `origin/${candidateBranch}`;
+      }
     }
   }
 
@@ -129,8 +270,8 @@ export function getCurrentBranch(cwd) {
 }
 
 export function getWorkingTreeState(cwd) {
-  const staged = gitChecked(cwd, ["diff", "--cached", "--name-only", "-z"]).stdout.split("\0").filter(Boolean);
-  const unstaged = gitChecked(cwd, ["diff", "--name-only", "-z"]).stdout.split("\0").filter(Boolean);
+  const staged = gitChecked(cwd, ["diff", "--cached", "--name-only", "--no-textconv", "-z"]).stdout.split("\0").filter(Boolean);
+  const unstaged = gitChecked(cwd, ["diff", "--name-only", "--no-textconv", "--ignore-submodules=dirty", "-z"]).stdout.split("\0").filter(Boolean);
   const untracked = gitChecked(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]).stdout.split("\0").filter(Boolean);
 
   return {
@@ -141,12 +282,16 @@ export function getWorkingTreeState(cwd) {
   };
 }
 
+/** Resolves the repository root and selects the working-tree or branch review target. */
 export function resolveReviewTarget(cwd, options = {}) {
-  ensureGitRepository(cwd);
+  const repoRoot = ensureGitRepository(cwd);
 
   const requestedScope = options.scope ?? "auto";
-  const baseRef = options.base ?? null;
-  const state = getWorkingTreeState(cwd);
+  const rawBase = options.base ?? null;
+  if (rawBase !== null && (typeof rawBase !== "string" || !rawBase.trim() || rawBase.trim().startsWith("-"))) {
+    throw new Error(`Invalid Git base reference: ${String(rawBase)}`);
+  }
+  const baseRef = rawBase === null ? null : rawBase.trim();
   const supportedScopes = new Set(["auto", "working-tree", "branch"]);
 
   if (baseRef) {
@@ -173,7 +318,7 @@ export function resolveReviewTarget(cwd, options = {}) {
   }
 
   if (requestedScope === "branch") {
-    const detectedBase = detectDefaultBranch(cwd);
+    const detectedBase = detectDefaultBranch(repoRoot);
     return {
       mode: "branch",
       label: `branch diff against ${detectedBase}`,
@@ -182,6 +327,7 @@ export function resolveReviewTarget(cwd, options = {}) {
     };
   }
 
+  const state = getWorkingTreeState(repoRoot);
   if (state.isDirty) {
     return {
       mode: "working-tree",
@@ -190,7 +336,7 @@ export function resolveReviewTarget(cwd, options = {}) {
     };
   }
 
-  const detectedBase = detectDefaultBranch(cwd);
+  const detectedBase = detectDefaultBranch(repoRoot);
   return {
     mode: "branch",
     label: `branch diff against ${detectedBase}`,
@@ -203,52 +349,163 @@ function formatSection(title, body) {
   return [`## ${title}`, "", body.trim() ? body.trim() : "(none)", ""].join("\n");
 }
 
+/** Safely reads an untracked regular text file without following symlinks, blocking on FIFOs, or exceeding MAX_UNTRACKED_BYTES. */
 function formatUntrackedFile(cwd, relativePath) {
   const absolutePath = path.join(cwd, relativePath);
-  let lstat;
+  const noFollowFlag = fs.constants.O_NOFOLLOW ?? 0;
+  const nonBlockFlag = fs.constants.O_NONBLOCK ?? 0;
+
+  if (!noFollowFlag) {
+    try {
+      const lstat = fs.lstatSync(absolutePath);
+      if (lstat.isSymbolicLink()) {
+        return {
+          entry: fs.existsSync(absolutePath)
+            ? `### ${relativePath}\n(skipped: symlink not followed)`
+            : `### ${relativePath}\n(skipped: broken symlink or unreadable file)`,
+          inlined: false,
+          bytes: 0
+        };
+      }
+      if (lstat.isDirectory()) {
+        return { entry: `### ${relativePath}\n(skipped: directory)`, inlined: false, bytes: 0 };
+      }
+      if (!lstat.isFile()) {
+        return { entry: `### ${relativePath}\n(skipped: non-regular file)`, inlined: false, bytes: 0 };
+      }
+    } catch {
+      return { entry: `### ${relativePath}\n(skipped: broken symlink or unreadable file)`, inlined: false, bytes: 0 };
+    }
+  }
+
+  let fd = null;
   try {
-    lstat = fs.lstatSync(absolutePath);
-  } catch {
-    return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
-  }
-  if (lstat.isSymbolicLink()) {
-    return fs.existsSync(absolutePath)
-      ? `### ${relativePath}\n(skipped: symlink not followed)`
-      : `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
-  }
-  if (lstat.isDirectory()) {
-    return `### ${relativePath}\n(skipped: directory)`;
-  }
-  if (!lstat.isFile()) {
-    return `### ${relativePath}\n(skipped: non-regular file)`;
-  }
-  if (lstat.size > MAX_UNTRACKED_BYTES) {
-    return `### ${relativePath}\n(skipped: ${lstat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit)`;
+    fd = fs.openSync(absolutePath, fs.constants.O_RDONLY | noFollowFlag | nonBlockFlag);
+  } catch (error) {
+    const code = error && /** @type {NodeJS.ErrnoException} */ (error).code;
+    if (code === "EISDIR") {
+      return { entry: `### ${relativePath}\n(skipped: directory)`, inlined: false, bytes: 0 };
+    }
+    if (code === "ELOOP") {
+      return {
+        entry: fs.existsSync(absolutePath)
+          ? `### ${relativePath}\n(skipped: symlink not followed)`
+          : `### ${relativePath}\n(skipped: broken symlink or unreadable file)`,
+        inlined: false,
+        bytes: 0
+      };
+    }
+    return { entry: `### ${relativePath}\n(skipped: broken symlink or unreadable file)`, inlined: false, bytes: 0 };
   }
 
   let buffer;
   try {
-    buffer = fs.readFileSync(absolutePath);
+    const stats = fs.fstatSync(fd);
+    if (stats.isDirectory()) {
+      return { entry: `### ${relativePath}\n(skipped: directory)`, inlined: false, bytes: 0 };
+    }
+    if (!stats.isFile()) {
+      return { entry: `### ${relativePath}\n(skipped: non-regular file)`, inlined: false, bytes: 0 };
+    }
+    if (stats.size > MAX_UNTRACKED_BYTES) {
+      return {
+        entry: `### ${relativePath}\n(skipped: ${stats.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit)`,
+        inlined: false,
+        bytes: 0
+      };
+    }
+
+    const readBuffer = Buffer.allocUnsafe(MAX_UNTRACKED_BYTES + 1);
+    let totalRead = 0;
+    while (totalRead < readBuffer.length) {
+      const chunkRead = fs.readSync(fd, readBuffer, totalRead, readBuffer.length - totalRead, null);
+      if (chunkRead === 0) {
+        break;
+      }
+      totalRead += chunkRead;
+    }
+    if (totalRead > MAX_UNTRACKED_BYTES) {
+      return {
+        entry: `### ${relativePath}\n(skipped: ${totalRead} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit)`,
+        inlined: false,
+        bytes: 0
+      };
+    }
+    buffer = readBuffer.subarray(0, totalRead);
   } catch {
-    return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
-  }
-  if (!isProbablyText(buffer)) {
-    return `### ${relativePath}\n(skipped: binary file)`;
+    return { entry: `### ${relativePath}\n(skipped: broken symlink or unreadable file)`, inlined: false, bytes: 0 };
+  } finally {
+    fs.closeSync(fd);
   }
 
-  return [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
+  if (!isProbablyText(buffer)) {
+    return { entry: `### ${relativePath}\n(skipped: binary file)`, inlined: false, bytes: 0 };
+  }
+
+  return {
+    entry: [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n"),
+    inlined: true,
+    bytes: buffer.length
+  };
+}
+
+/** Formats untracked text files up to aggregate file-count and byte budgets. */
+function formatUntrackedFilesSection(cwd, untrackedFiles) {
+  const entries = [];
+  let inlinedFiles = 0;
+  let totalInlinedBytes = 0;
+
+  for (const file of untrackedFiles) {
+    if (inlinedFiles >= MAX_TOTAL_UNTRACKED_INLINE_FILES || totalInlinedBytes >= MAX_TOTAL_UNTRACKED_INLINE_BYTES) {
+      entries.push(
+        `### ${file}\n(skipped: omitted after reaching untracked inline limit (${MAX_TOTAL_UNTRACKED_INLINE_FILES} files / ${MAX_TOTAL_UNTRACKED_INLINE_BYTES} bytes))`
+      );
+      continue;
+    }
+
+    const formatted = formatUntrackedFile(cwd, file);
+    if (formatted.inlined && totalInlinedBytes + formatted.bytes > MAX_TOTAL_UNTRACKED_INLINE_BYTES) {
+      entries.push(
+        `### ${file}\n(skipped: omitted because including ${formatted.bytes} bytes would exceed ${MAX_TOTAL_UNTRACKED_INLINE_BYTES} byte untracked limit)`
+      );
+      continue;
+    }
+
+    if (formatted.inlined) {
+      inlinedFiles += 1;
+      totalInlinedBytes += formatted.bytes;
+    }
+    entries.push(formatted.entry);
+  }
+
+  return entries.join("\n\n");
 }
 
 function collectWorkingTreeContext(cwd, state, options = {}) {
   const includeDiff = options.includeDiff !== false;
-  const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout.trim();
+  const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all", "--ignore-submodules=dirty"]).stdout.trim();
   const changedFiles = listUniqueFiles(state.staged, state.unstaged, state.untracked);
+  const untrackedBody = formatUntrackedFilesSection(cwd, state.untracked);
 
   let parts;
   if (includeDiff) {
-    const stagedDiff = gitChecked(cwd, ["diff", "--cached", "--binary", "--no-ext-diff", "--submodule=diff"]).stdout;
-    const unstagedDiff = gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff"]).stdout;
-    const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
+    const stagedDiff = gitChecked(cwd, [
+      "diff",
+      "--cached",
+      "--binary",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--submodule=short",
+      "--ignore-submodules=dirty"
+    ]).stdout;
+    const unstagedDiff = gitChecked(cwd, [
+      "diff",
+      "--binary",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--submodule=short",
+      "--ignore-submodules=dirty"
+    ]).stdout;
     parts = [
       formatSection("Git Status", status),
       formatSection("Staged Diff", stagedDiff),
@@ -256,9 +513,19 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
       formatSection("Untracked Files", untrackedBody)
     ];
   } else {
-    const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached"]).stdout.trim();
-    const unstagedStat = gitChecked(cwd, ["diff", "--shortstat"]).stdout.trim();
-    const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
+    const stagedStat = gitChecked(cwd, [
+      "diff",
+      "--shortstat",
+      "--cached",
+      "--no-textconv",
+      "--ignore-submodules=dirty"
+    ]).stdout.trim();
+    const unstagedStat = gitChecked(cwd, [
+      "diff",
+      "--shortstat",
+      "--no-textconv",
+      "--ignore-submodules=dirty"
+    ]).stdout.trim();
     parts = [
       formatSection("Git Status", status),
       formatSection("Staged Diff Stat", stagedStat),
@@ -280,9 +547,9 @@ function collectBranchContext(cwd, baseRef, options = {}) {
   const includeDiff = options.includeDiff !== false;
   const comparison = options.comparison ?? buildBranchComparison(cwd, baseRef);
   const currentBranch = getCurrentBranch(cwd);
-  const changedFiles = gitChecked(cwd, ["diff", "--name-only", "-z", comparison.commitRange]).stdout.split("\0").filter(Boolean);
-  const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
-  const diffStat = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim();
+  const changedFiles = gitChecked(cwd, ["diff", "--name-only", "--no-textconv", "-z", comparison.commitRange]).stdout.split("\0").filter(Boolean);
+  const logOutput = gitChecked(cwd, ["log", "--no-show-signature", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
+  const diffStat = gitChecked(cwd, ["diff", "--stat", "--no-textconv", comparison.commitRange]).stdout.trim();
 
   return {
     mode: "branch",
@@ -293,7 +560,7 @@ function collectBranchContext(cwd, baseRef, options = {}) {
           formatSection("Diff Stat", diffStat),
           formatSection(
             "Branch Diff",
-            gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff", comparison.commitRange]).stdout
+            gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=diff", comparison.commitRange]).stdout
           )
         ].join("\n")
       : [
@@ -328,8 +595,8 @@ export function collectReviewContext(cwd, target, options = {}) {
     diffBytes = measureCombinedGitOutputBytes(
       repoRoot,
       [
-        ["diff", "--cached", "--binary", "--no-ext-diff", "--submodule=diff"],
-        ["diff", "--binary", "--no-ext-diff", "--submodule=diff"]
+        ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=short", "--ignore-submodules=dirty"],
+        ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=short", "--ignore-submodules=dirty"]
       ],
       maxInlineDiffBytes
     );
@@ -340,10 +607,10 @@ export function collectReviewContext(cwd, target, options = {}) {
     details = collectWorkingTreeContext(repoRoot, state, { includeDiff });
   } else {
     const comparison = buildBranchComparison(repoRoot, target.baseRef);
-    const fileCount = gitChecked(repoRoot, ["diff", "--name-only", "-z", comparison.commitRange]).stdout.split("\0").filter(Boolean).length;
+    const fileCount = gitChecked(repoRoot, ["diff", "--name-only", "--no-textconv", "-z", comparison.commitRange]).stdout.split("\0").filter(Boolean).length;
     diffBytes = measureGitOutputBytes(
       repoRoot,
-      ["diff", "--binary", "--no-ext-diff", "--submodule=diff", comparison.commitRange],
+      ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=diff", comparison.commitRange],
       maxInlineDiffBytes
     );
     includeDiff = options.includeDiff ?? (fileCount <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);

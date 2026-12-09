@@ -264,7 +264,8 @@ function runStopReview(cwd, input = {}, timeoutMs = STOP_REVIEW_TIMEOUT_MS) {
     env: childEnv,
     input: prompt,
     encoding: "utf8",
-    timeout: timeoutMs
+    timeout: timeoutMs,
+    windowsHide: true
   });
 
   if (result.error?.code === "ETIMEDOUT") {
@@ -276,7 +277,7 @@ function runStopReview(cwd, input = {}, timeoutMs = STOP_REVIEW_TIMEOUT_MS) {
   }
 
   if (result.status !== 0) {
-    const detail = String(result.stderr || result.stdout || "").trim();
+    const detail = String(result.stderr || result.stdout || result.error?.message || "").trim();
     return {
       ok: false,
       reason: detail

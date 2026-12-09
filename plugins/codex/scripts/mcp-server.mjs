@@ -11,8 +11,8 @@ import {
   teardownBrokerSession,
   withBrokerLock
 } from "./lib/broker-lifecycle.mjs";
-import { interruptAppServerTurn } from "./lib/codex.mjs";
 import {
+  assertExistingWorkspaceCwd,
   cancelJob,
   getResult,
   getResumeCandidate,
@@ -179,7 +179,7 @@ const TOOL_DEFINITIONS = [
         },
         threadId: {
           type: "string",
-          description: "Resume a specific Codex thread ID in the same conversation."
+          description: "ID of the Codex thread to resume. When set, bypasses automatic session lookup."
         },
         resumeLast: {
           type: "boolean",
@@ -314,11 +314,6 @@ function writeJsonRpc(message) {
     return;
   }
   process.stdout.write(`${JSON.stringify(message)}\n`);
-}
-
-/** Sends a successful JSON-RPC response. */
-function sendResult(id, result) {
-  writeJsonRpc({ jsonrpc: "2.0", id, result });
 }
 
 /** Sends a JSON-RPC error response. */
@@ -460,7 +455,7 @@ function startServer() {
   }
 
   function isValidJsonRpcId(id) {
-    return id === null || typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+    return typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
   }
 
   function buildRequestKey(id) {
@@ -473,43 +468,18 @@ function startServer() {
     }
     entry.cancelled = true;
     entry.controller.abort();
-    if (!entry.interruptSent && entry.activeTurn.threadId && entry.activeTurn.turnId && entry.workspaceCwd) {
-      entry.interruptSent = true;
-      void interruptAppServerTurn(entry.workspaceCwd, {
-        threadId: entry.activeTurn.threadId,
-        turnId: entry.activeTurn.turnId
-      }).catch(() => {});
-    }
   }
 
   /** Dispatches a single MCP tool invocation and formats its response. */
   async function executeTool(toolName, args, progressToken, cancellationState = null) {
+    if (args.cwd !== undefined) {
+      assertExistingWorkspaceCwd(resolveCommandCwd(args.cwd));
+    }
     if (BROKER_WORKSPACE_TOOLS.has(toolName)) {
       trackWorkspace(args.cwd);
     }
     const progressSession = createMcpProgressSession(progressToken);
     const forwardProgress = (event) => {
-      if (cancellationState && event && typeof event === "object") {
-        if (event.threadId) {
-          cancellationState.activeTurn.threadId = event.threadId;
-        }
-        if (event.turnId) {
-          cancellationState.activeTurn.turnId = event.turnId;
-        }
-        if (
-          cancellationState.cancelled &&
-          !cancellationState.interruptSent &&
-          cancellationState.activeTurn.threadId &&
-          cancellationState.activeTurn.turnId &&
-          cancellationState.workspaceCwd
-        ) {
-          cancellationState.interruptSent = true;
-          void interruptAppServerTurn(cancellationState.workspaceCwd, {
-            threadId: cancellationState.activeTurn.threadId,
-            turnId: cancellationState.activeTurn.turnId
-          }).catch(() => {});
-        }
-      }
       if (!cancellationState?.cancelled) {
         progressSession.onProgress?.(event);
       }
@@ -634,7 +604,7 @@ function startServer() {
           });
           return {
             content: [{ type: "text", text: result.rendered }],
-            isError: false
+            isError: result.payload?.job?.status === "failed"
           };
         }
 
@@ -686,8 +656,20 @@ function startServer() {
         if (!session) {
           return;
         }
+        let permissionDenied = false;
+        let forceKillWindows = false;
         if (session.endpoint) {
-          await sendBrokerShutdown(session.endpoint).catch(() => {});
+          const shutdownOutcome = await sendBrokerShutdown(session.endpoint).catch(() => ({
+            sent: false,
+            permissionDenied: false,
+            connected: false
+          }));
+          permissionDenied = Boolean(shutdownOutcome?.permissionDenied);
+          forceKillWindows =
+            process.platform === "win32" && Boolean(shutdownOutcome?.connected && !shutdownOutcome?.sent);
+        }
+        if (permissionDenied) {
+          return;
         }
         teardownBrokerSession({
           endpoint: session.endpoint ?? null,
@@ -695,7 +677,9 @@ function startServer() {
           logFile: session.logFile ?? null,
           sessionDir: session.sessionDir ?? null,
           pid: session.pid ?? null,
-          killProcess: terminateProcessTree
+          pidStartTime: session.pidStartTime ?? null,
+          killProcess: terminateProcessTree,
+          forceKill: forceKillWindows
         });
         clearBrokerSessionIfMatching(workspaceRoot, session.endpoint);
       }).catch(() => {});
@@ -739,29 +723,45 @@ function startServer() {
     await shutdownAndExit(0);
   }
 
-  /** Handles a single incoming JSON-RPC request or notification message. */
-  async function handleMessage(message) {
+  /** Handles a single decoded JSON-RPC request or notification and passes any response envelope to reply. */
+  async function handleSingleMessage(message, reply = writeJsonRpc, { inBatch = false } = {}) {
+    const replyResult = (id, result) => {
+      reply({ jsonrpc: "2.0", id, result });
+    };
+    const replyError = (id, code, errorMessage, data = undefined) => {
+      const error = data === undefined ? { code, message: errorMessage } : { code, message: errorMessage, data };
+      reply({ jsonrpc: "2.0", id, error });
+    };
+
     if (!message || typeof message !== "object" || Array.isArray(message)) {
-      sendError(null, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request.");
+      replyError(null, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request.");
       return;
     }
 
     const safeErrorId = isValidJsonRpcId(message.id) ? message.id : null;
     if (message.jsonrpc !== "2.0") {
-      sendError(safeErrorId, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC version.");
+      replyError(safeErrorId, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC version.");
       return;
     }
 
     if (message.id !== undefined && !isValidJsonRpcId(message.id)) {
-      sendError(null, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request id.");
+      replyError(null, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request id.");
       return;
     }
 
-    const hasId = message.id !== undefined && message.id !== null;
+    const hasId = message.id !== undefined;
     const method = message.method;
     if (typeof method !== "string") {
+      replyError(hasId ? message.id : null, JSONRPC_INVALID_REQUEST, "Missing JSON-RPC method.");
+      return;
+    }
+
+    if (
+      message.params !== undefined &&
+      (message.params === null || typeof message.params !== "object" || Array.isArray(message.params))
+    ) {
       if (hasId) {
-        sendError(message.id, JSONRPC_INVALID_REQUEST, "Missing JSON-RPC method.");
+        replyError(message.id, JSONRPC_INVALID_PARAMS, "Invalid JSON-RPC params.");
       }
       return;
     }
@@ -770,7 +770,7 @@ function startServer() {
     if (!hasId) {
       if (method === "notifications/cancelled") {
         const rawRequestId = message.params?.requestId;
-        if (isValidJsonRpcId(rawRequestId) && rawRequestId !== null) {
+        if (isValidJsonRpcId(rawRequestId)) {
           abortInFlightEntry(inFlightRequests.get(buildRequestKey(rawRequestId)));
         }
       }
@@ -779,14 +779,33 @@ function startServer() {
 
     switch (method) {
       case "initialize": {
-        const requestedVersion =
-          typeof message.params?.protocolVersion === "string" && message.params.protocolVersion.trim()
-            ? message.params.protocolVersion.trim()
-            : DEFAULT_PROTOCOL_VERSION;
+        if (inBatch) {
+          replyError(message.id, JSONRPC_INVALID_REQUEST, "Batching initialize requests is not allowed.");
+          return;
+        }
+        const params = message.params;
+        if (
+          !params ||
+          typeof params !== "object" ||
+          Array.isArray(params) ||
+          typeof params.protocolVersion !== "string" ||
+          !params.protocolVersion.trim() ||
+          !params.clientInfo ||
+          typeof params.clientInfo !== "object" ||
+          Array.isArray(params.clientInfo)
+        ) {
+          replyError(
+            message.id,
+            JSONRPC_INVALID_PARAMS,
+            "initialize requires non-empty string protocolVersion and object clientInfo."
+          );
+          return;
+        }
+        const requestedVersion = params.protocolVersion.trim();
         const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
           ? requestedVersion
           : DEFAULT_PROTOCOL_VERSION;
-        sendResult(message.id, {
+        replyResult(message.id, {
           protocolVersion: negotiatedVersion,
           capabilities: {
             tools: {}
@@ -800,23 +819,23 @@ function startServer() {
       }
 
       case "ping":
-        sendResult(message.id, {});
+        replyResult(message.id, {});
         return;
 
       case "tools/list":
-        sendResult(message.id, { tools: TOOL_DEFINITIONS });
+        replyResult(message.id, { tools: TOOL_DEFINITIONS });
         return;
 
       case "tools/call": {
         const params = message.params;
         if (!params || typeof params !== "object" || typeof params.name !== "string") {
-          sendError(message.id, JSONRPC_INVALID_PARAMS, "Missing tool name in tools/call.");
+          replyError(message.id, JSONRPC_INVALID_PARAMS, "Missing tool name in tools/call.");
           return;
         }
 
         const tool = TOOL_BY_NAME.get(params.name);
         if (!tool) {
-          sendError(message.id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${params.name}`);
+          replyError(message.id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${params.name}`);
           return;
         }
 
@@ -825,7 +844,7 @@ function startServer() {
           validatedArgs = validateToolArguments(tool, params.arguments);
         } catch (validationError) {
           const text = validationError instanceof Error ? validationError.message : String(validationError);
-          sendResult(message.id, {
+          replyResult(message.id, {
             content: [{ type: "text", text }],
             isError: true
           });
@@ -835,10 +854,7 @@ function startServer() {
         const requestKey = buildRequestKey(message.id);
         const cancellationState = {
           controller: new AbortController(),
-          cancelled: false,
-          interruptSent: false,
-          workspaceCwd: validatedArgs.cwd ?? process.cwd(),
-          activeTurn: { threadId: null, turnId: null }
+          cancelled: false
         };
         inFlightRequests.set(requestKey, cancellationState);
 
@@ -850,12 +866,12 @@ function startServer() {
             cancellationState
           );
           if (!cancellationState.cancelled) {
-            sendResult(message.id, toolResult);
+            replyResult(message.id, toolResult);
           }
         } catch (error) {
           if (!cancellationState.cancelled) {
             const text = error instanceof Error ? error.message : String(error);
-            sendResult(message.id, {
+            replyResult(message.id, {
               content: [{ type: "text", text }],
               isError: true
             });
@@ -867,8 +883,48 @@ function startServer() {
       }
 
       default:
-        sendError(message.id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
+        replyError(message.id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
     }
+  }
+
+  /** Handles single JSON-RPC payloads as well as JSON-RPC 2.0 batch arrays. */
+  async function handleMessage(payload) {
+    if (Array.isArray(payload)) {
+      if (payload.length === 0) {
+        sendError(null, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request.");
+        return;
+      }
+      const batchResponses = [];
+      await Promise.all(
+        payload.map(async (item) => {
+          try {
+            await handleSingleMessage(
+              item,
+              (envelope) => {
+                batchResponses.push(envelope);
+              },
+              { inBatch: true }
+            );
+          } catch (error) {
+            const text = error instanceof Error ? error.message : String(error);
+            logDiagnostic(`Unhandled message error: ${text}`);
+            if (item && typeof item === "object" && isValidJsonRpcId(item.id)) {
+              batchResponses.push({
+                jsonrpc: "2.0",
+                id: item.id,
+                error: { code: JSONRPC_INTERNAL_ERROR, message: text }
+              });
+            }
+          }
+        })
+      );
+      if (batchResponses.length > 0) {
+        writeJsonRpc(batchResponses);
+      }
+      return;
+    }
+
+    await handleSingleMessage(payload, writeJsonRpc);
   }
 
   function dispatchLine(line) {
@@ -893,7 +949,7 @@ function startServer() {
       .catch((error) => {
         const text = error instanceof Error ? error.message : String(error);
         logDiagnostic(`Unhandled message error: ${text}`);
-        if (message?.id !== undefined && isValidJsonRpcId(message.id) && message.id !== null) {
+        if (!Array.isArray(message) && message?.id !== undefined && isValidJsonRpcId(message.id)) {
           sendError(message.id, JSONRPC_INTERNAL_ERROR, text);
         }
       })

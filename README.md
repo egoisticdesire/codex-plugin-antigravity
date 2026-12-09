@@ -14,13 +14,14 @@ Use OpenAI's local Codex CLI from inside Google Antigravity to run code reviews,
   - `/codex-adversarial-review` — steerable challenge review questioning design tradeoffs, assumptions, and failure modes.
   - `/codex-rescue` — delegate investigation, consultation, or fixes to the `codex-rescue` subagent.
   - `/codex-status` — inspect active/recent Codex jobs for the workspace.
-  - `/codex-result` — fetch the stored final output and `codex resume <session-id>` handle for a finished job.
+  - `/codex-result` — fetch the stored final output for a finished job, including the `codex resume <session-id>` command for resumable tasks.
   - `/codex-cancel` — cancel an active background Codex job.
 - **Lifecycle Hooks (`hooks.json`)**: `SessionStart` stale broker cleanup and optional `Stop` review gate.
 
 ## Requirements
 
-- **Node.js 18.18 or later**
+- **Google Antigravity 1.5.3 or later** is required for consistent sharing of `PLUGIN_DATA` between plugin MCP servers and hooks.
+- **Node.js 20 or later**
 - **Codex CLI (`@openai/codex`)** installed and authenticated (`codex login` with ChatGPT subscription or OpenAI API key, or a configured custom provider in `~/.codex/config.toml`).
 
 ## Install in Antigravity
@@ -104,7 +105,7 @@ You can also symlink `./plugins/codex` into `~/.gemini/config/plugins/codex` and
 /codex-setup --disable-review-gate
 ```
 
-When enabled, the `Stop` hook runs a targeted Codex check after agent code-editing turns and injects `{"decision": "continue", ...}` if blocking issues are found (guarded against loops via `terminationReason` and `continuationActive`).
+When enabled, the `Stop` hook runs a fresh Codex stop-gate review on eligible turns (when `terminationReason` is `NO_TOOL_CALL` or absent) and returns `{"decision": "continue", ...}` if blocking issues are found (guarded against loops via `terminationReason` and `continuationActive`).
 
 ## Differences from `openai/codex-plugin-cc`
 

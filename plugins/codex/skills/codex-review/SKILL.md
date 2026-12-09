@@ -16,7 +16,7 @@ Run a native read-only Codex code review against local git state (`[--wait|--bac
 
 ## Execution Mode
 
-1. If the user passed `--wait`, set `background: false` without asking.
+1. If the user passed `--wait`, follow the polling flow below without asking for confirmation.
 2. If the user passed `--background`, set `background: true` without asking.
 3. Otherwise estimate the change size first via `run_command`:
    - For working-tree or auto review: inspect `git status --short --untracked-files=all`, `git diff --shortstat --cached`, and `git diff --shortstat`.
@@ -34,6 +34,6 @@ Call `call_mcp_tool`:
 - `ToolName`: `"codex_review"`
 - `Arguments`: `{ cwd, base, scope, model, background, sessionId }` (omit unset optional fields).
 
-Pass `sessionId` on each call when known to keep concurrent conversations in the same workspace isolated. For `--wait` or **Wait for results**, launch with `background: true` if the review may take more than 2 minutes. Poll `codex_status` with `{ cwd, jobId, sessionId, wait: true, timeoutMs: 120000 }` up to 8 times. Once the job reaches a terminal state, call `codex_result` with `{ cwd, jobId, sessionId }` and return its output verbatim.
+Include `sessionId` in every call when known to keep concurrent conversations in the same workspace isolated. For `--wait` or **Wait for results**, start the review with `background: true` to stay within Antigravity's 3-minute MCP call limit. Call `codex_status` with `{ cwd, jobId, sessionId, wait: true, timeoutMs: 120000 }` up to 8 times, stopping when the status is `completed`, `failed`, or `cancelled`. Then call `codex_result` with `{ cwd, jobId, sessionId }` and return its output verbatim. If the job is still active after 8 polls, return the latest status and `jobId`. Tell the user they can check with `/codex-status <jobId>` or cancel with `/codex-cancel <jobId>`.
 
-If `background: false`, return the tool output verbatim. If `background: true` (when background execution was requested), return the launch output and tell the user they can check progress with `/codex-status`.
+If the user chose `--background` or **Run in background**, return the launch output and tell the user they can check progress with `/codex-status`.

@@ -145,7 +145,7 @@ export function resolveStateDir(cwd) {
     canonicalWorkspaceRoot = workspaceRoot;
   }
 
-  const slugSource = path.basename(workspaceRoot) || "workspace";
+  const slugSource = path.basename(canonicalWorkspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
   const stateRoot = resolveStateRoot();
@@ -283,6 +283,54 @@ function createLockToken() {
   return `${process.pid}:${hr}:${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const LIVE_LOCK_MAX_STALE_MS = 120_000;
+const RECLAIM_LOCK_STALE_MS = 1000;
+const WINDOWS_RENAME_MAX_ATTEMPTS = 5;
+const WINDOWS_RENAME_RETRY_DELAY_MS = 15;
+const WINDOWS_TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+/** Returns true when a lockfile error reflects transient Windows file contention. */
+function isWindowsTransientLockError(error, platform = process.platform) {
+  const code = error && /** @type {NodeJS.ErrnoException} */ (error).code;
+  return platform === "win32" && typeof code === "string" && WINDOWS_TRANSIENT_RENAME_CODES.has(code);
+}
+
+/** Sleeps synchronously for brief Windows file-lock retry windows without busy spinning. */
+function sleepSync(delayMs) {
+  try {
+    Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, delayMs);
+  } catch {
+    // Fall back gracefully if Atomics.wait is unsupported on the current thread.
+  }
+}
+
+/** Renames a temp file over the target with bounded Windows transient-lock retries. */
+export function renameFileWithWindowsRetry(
+  tempPath,
+  filePath,
+  platform = process.platform,
+  renameImpl = fs.renameSync
+) {
+  for (let attempt = 1; attempt <= WINDOWS_RENAME_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      renameImpl(tempPath, filePath);
+      return;
+    } catch (error) {
+      const code = error && /** @type {NodeJS.ErrnoException} */ (error).code;
+      const shouldRetry =
+        platform === "win32" &&
+        typeof code === "string" &&
+        WINDOWS_TRANSIENT_RENAME_CODES.has(code) &&
+        attempt < WINDOWS_RENAME_MAX_ATTEMPTS;
+      if (!shouldRetry) {
+        throw error;
+      }
+      sleepSync(WINDOWS_RENAME_RETRY_DELAY_MS);
+    }
+  }
+}
+
 /** Inspects an existing lockfile without treating ENOENT under contention as a stale lock to delete. */
 function inspectLockFile(lockPath, staleMs = LOCK_STALE_MS) {
   let stats;
@@ -291,6 +339,9 @@ function inspectLockFile(lockPath, staleMs = LOCK_STALE_MS) {
   } catch (error) {
     if (error?.code === "ENOENT") {
       return { status: "gone" };
+    }
+    if (isWindowsTransientLockError(error)) {
+      return { status: "held" };
     }
     throw error;
   }
@@ -306,6 +357,9 @@ function inspectLockFile(lockPath, staleMs = LOCK_STALE_MS) {
     if (error?.code === "ENOENT") {
       return { status: "gone" };
     }
+    if (isWindowsTransientLockError(error)) {
+      return { status: "held" };
+    }
     throw error;
   }
 
@@ -317,59 +371,136 @@ function inspectLockFile(lockPath, staleMs = LOCK_STALE_MS) {
       : { status: "held" };
   }
 
-  if (ageMs > staleMs) {
-    return { status: "stale", dev: stats.dev, ino: stats.ino, content };
+  const ownerPid = Number.parseInt(content.split(":")[0], 10);
+  if (Number.isInteger(ownerPid) && ownerPid > 1 && ownerPid !== process.pid) {
+    if (isProcessMissing(ownerPid)) {
+      return { status: "stale", dev: stats.dev, ino: stats.ino, content };
+    }
+    const liveCeilingMs = Math.max(staleMs, LIVE_LOCK_MAX_STALE_MS);
+    return ageMs > liveCeilingMs
+      ? { status: "stale", dev: stats.dev, ino: stats.ino, content }
+      : { status: "held" };
   }
 
-  const ownerPid = Number.parseInt(content.split(":")[0], 10);
-  if (Number.isInteger(ownerPid) && ownerPid > 1 && ownerPid !== process.pid && isProcessMissing(ownerPid)) {
+  if (ageMs > staleMs) {
     return { status: "stale", dev: stats.dev, ino: stats.ino, content };
   }
 
   return { status: "held" };
 }
 
+/** Reclaims a stale lock under a serialized .reclaim side-lock and returns true only when removed. */
 function reclaimStaleLock(lockPath, snapshot) {
-  let currentStats;
+  const reclaimLockPath = `${lockPath}.reclaim`;
+  let reclaimFd = null;
   try {
-    currentStats = fs.lstatSync(lockPath);
-  } catch (error) {
-    if (error?.code === "ENOENT") {
-      return;
+    reclaimFd = fs.openSync(reclaimLockPath, "wx", PRIVATE_FILE_MODE);
+    try {
+      fs.writeFileSync(reclaimFd, `${process.pid}:${Date.now()}\n`, "utf8");
+    } finally {
+      fs.closeSync(reclaimFd);
     }
-    throw error;
-  }
-
-  if (currentStats.dev !== snapshot.dev || currentStats.ino !== snapshot.ino) {
-    return;
-  }
-
-  const tombstone = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    fs.renameSync(lockPath, tombstone);
   } catch (error) {
-    if (error?.code === "ENOENT") {
-      return;
-    }
-    throw error;
-  }
-
-  try {
-    if (snapshot.content !== null) {
-      const movedContent = fs.readFileSync(tombstone, "utf8").trim();
-      if (movedContent !== snapshot.content && !fs.existsSync(lockPath)) {
+    if (error?.code === "EEXIST") {
+      try {
+        const reclaimStats = fs.lstatSync(reclaimLockPath);
+        let reclaimOwnerDead = false;
         try {
-          fs.renameSync(tombstone, lockPath);
-          return;
+          const rawReclaim = fs.readFileSync(reclaimLockPath, "utf8").trim();
+          const reclaimOwnerPid = Number.parseInt(rawReclaim.split(":")[0], 10);
+          reclaimOwnerDead =
+            Number.isInteger(reclaimOwnerPid) &&
+            reclaimOwnerPid > 1 &&
+            reclaimOwnerPid !== process.pid &&
+            isProcessMissing(reclaimOwnerPid);
         } catch {
-          // Discard tombstone if another lock holder already raced ahead.
+          reclaimOwnerDead = false;
+        }
+        if (reclaimOwnerDead || Date.now() - reclaimStats.mtimeMs > RECLAIM_LOCK_STALE_MS) {
+          removeFileIfExists(reclaimLockPath);
+        }
+      } catch {
+        // Ignore transient errors while checking stale reclaim side-lock.
+      }
+      return false;
+    }
+    if (isWindowsTransientLockError(error)) {
+      return false;
+    }
+    throw error;
+  }
+
+  try {
+    let currentStats;
+    try {
+      currentStats = fs.lstatSync(lockPath);
+    } catch (error) {
+      if (error?.code === "ENOENT" || isWindowsTransientLockError(error)) {
+        return false;
+      }
+      throw error;
+    }
+
+    if (currentStats.dev !== snapshot.dev || currentStats.ino !== snapshot.ino) {
+      return false;
+    }
+
+    if (snapshot.content !== null) {
+      let currentContent;
+      try {
+        currentContent = fs.readFileSync(lockPath, "utf8").trim();
+      } catch (error) {
+        if (error?.code === "ENOENT" || isWindowsTransientLockError(error)) {
+          return false;
+        }
+        throw error;
+      }
+      if (currentContent !== snapshot.content) {
+        return false;
+      }
+    }
+
+    const tombstone = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      fs.renameSync(lockPath, tombstone);
+    } catch (error) {
+      if (error?.code === "ENOENT" || isWindowsTransientLockError(error)) {
+        return false;
+      }
+      throw error;
+    }
+
+    let reclaimed = true;
+    try {
+      if (snapshot.content !== null) {
+        const movedContent = fs.readFileSync(tombstone, "utf8").trim();
+        if (movedContent !== snapshot.content && !fs.existsSync(lockPath)) {
+          try {
+            fs.renameSync(tombstone, lockPath);
+            reclaimed = false;
+          } catch {
+            // Discard tombstone if another lock holder already raced ahead.
+          }
+        }
+      }
+    } catch {
+      // Ignore read failures before unlinking tombstone.
+    } finally {
+      if (reclaimed) {
+        try {
+          removeFileIfExists(tombstone);
+        } catch {
+          // Best-effort tombstone cleanup.
         }
       }
     }
-  } catch {
-    // Ignore read failures before unlinking tombstone.
+    return reclaimed;
   } finally {
-    removeFileIfExists(tombstone);
+    try {
+      removeFileIfExists(reclaimLockPath);
+    } catch {
+      // Best-effort side-lock cleanup.
+    }
   }
 }
 
@@ -385,13 +516,16 @@ export function tryAcquireLockOnce(lockPath, staleMs = LOCK_STALE_MS) {
     }
     return { acquired: true, token };
   } catch (error) {
+    if (isWindowsTransientLockError(error)) {
+      return { acquired: false, retryImmediately: false };
+    }
     if (error?.code !== "EEXIST") {
       throw error;
     }
     const inspected = inspectLockFile(lockPath, staleMs);
     if (inspected.status === "stale") {
-      reclaimStaleLock(lockPath, inspected);
-      return { acquired: false, retryImmediately: true };
+      const reclaimed = reclaimStaleLock(lockPath, inspected);
+      return { acquired: false, retryImmediately: reclaimed };
     }
     if (inspected.status === "gone") {
       return { acquired: false, retryImmediately: true };
@@ -405,18 +539,29 @@ export function releaseLockFile(lockPath, token) {
   if (!lockPath || !token) {
     return;
   }
-  try {
-    const stats = fs.lstatSync(lockPath);
-    if (stats.isSymbolicLink() || !stats.isFile()) {
+  for (let attempt = 1; attempt <= WINDOWS_RENAME_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const stats = fs.lstatSync(lockPath);
+      if (stats.isSymbolicLink() || !stats.isFile()) {
+        return;
+      }
+      const current = fs.readFileSync(lockPath, "utf8").trim();
+      if (current !== token.trim()) {
+        return;
+      }
+      removeFileIfExists(lockPath);
       return;
-    }
-    const current = fs.readFileSync(lockPath, "utf8").trim();
-    if (current !== token.trim()) {
-      return;
-    }
-    removeFileIfExists(lockPath);
-  } catch (error) {
-    if (error?.code !== "ENOENT") {
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        return;
+      }
+      if (isWindowsTransientLockError(error)) {
+        if (attempt < WINDOWS_RENAME_MAX_ATTEMPTS) {
+          sleepSync(WINDOWS_RENAME_RETRY_DELAY_MS);
+          continue;
+        }
+        return;
+      }
       throw error;
     }
   }
@@ -461,12 +606,12 @@ function withStateLock(cwd, fn) {
   }
 }
 
-/** Atomically writes JSON via a temporary staging file and rename to prevent partial reads. */
+/** Serializes JSON atomically to disk with private mode and Windows rename retries. */
 export function writeJsonAtomic(filePath, value, mode = PRIVATE_FILE_MODE) {
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     fs.writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode });
-    fs.renameSync(tempPath, filePath);
+    renameFileWithWindowsRetry(tempPath, filePath);
   } catch (error) {
     removeFileIfExists(tempPath);
     throw error;

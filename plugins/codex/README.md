@@ -14,7 +14,7 @@ To uninstall, run `agy plugin uninstall codex` or remove it via **Customizations
 
 ## Components
 
-- **MCP Server (`companion`)**: `scripts/mcp-server.mjs` exposes `codex_setup`, `codex_review`, `codex_adversarial_review`, `codex_task`, `codex_resume_candidate`, `codex_status`, `codex_result`, and `codex_cancel`.
+- **MCP server (`companion`, exposed as `codex_companion`)** — `scripts/mcp-server.mjs` provides `codex_setup`, `codex_review`, `codex_adversarial_review`, `codex_task`, `codex_resume_candidate`, `codex_status`, `codex_result`, and `codex_cancel`.
 - **Subagent (`codex-rescue`)**: `agents/codex-rescue.md` forwards tasks to `codex_companion` / `codex_task`.
 - **Skills**: `/codex-setup`, `/codex-review`, `/codex-adversarial-review`, `/codex-rescue`, `/codex-status`, `/codex-result`, `/codex-cancel`, plus internal `codex-cli-runtime`, `codex-result-handling`, and `gpt-5-4-prompting`.
 - **Hooks**: `hooks.json` configures `SessionStart` stale broker cleanup and the optional `Stop` review gate.

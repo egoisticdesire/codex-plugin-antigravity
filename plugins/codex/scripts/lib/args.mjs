@@ -25,7 +25,9 @@ export function parseArgs(argv, config = {}) {
     }
 
     if (token.startsWith("--")) {
-      const [rawKey, inlineValue] = token.slice(2).split("=", 2);
+      const separatorIndex = token.indexOf("=", 2);
+      const rawKey = separatorIndex === -1 ? token.slice(2) : token.slice(2, separatorIndex);
+      const inlineValue = separatorIndex === -1 ? undefined : token.slice(separatorIndex + 1);
       const key = aliasMap[rawKey] ?? rawKey;
 
       if (booleanOptions.has(key)) {
@@ -73,30 +75,42 @@ export function parseArgs(argv, config = {}) {
   return { options, positionals };
 }
 
+/** Splits a raw CLI flag string into argv tokens while preserving literal backslashes in paths. */
 export function splitRawArgumentString(raw) {
   const tokens = [];
   let current = "";
   let quote = null;
-  let escaping = false;
 
-  for (const character of raw) {
-    if (escaping) {
-      current += character;
-      escaping = false;
-      continue;
-    }
+  for (let index = 0; index < raw.length; index += 1) {
+    const character = raw[index];
+    const next = raw[index + 1];
 
-    if (character === "\\") {
-      escaping = true;
-      continue;
-    }
-
-    if (quote) {
-      if (character === quote) {
+    if (quote === "'") {
+      if (character === "'") {
         quote = null;
       } else {
         current += character;
       }
+      continue;
+    }
+
+    if (quote === "\"") {
+      if (character === "\\" && (next === "\"" || next === "\\")) {
+        current += next;
+        index += 1;
+        continue;
+      }
+      if (character === "\"") {
+        quote = null;
+      } else {
+        current += character;
+      }
+      continue;
+    }
+
+    if (character === "\\" && next !== undefined && (next === "\"" || next === "'" || /\s/.test(next))) {
+      current += next;
+      index += 1;
       continue;
     }
 
@@ -114,10 +128,6 @@ export function splitRawArgumentString(raw) {
     }
 
     current += character;
-  }
-
-  if (escaping) {
-    current += "\\";
   }
 
   if (current) {

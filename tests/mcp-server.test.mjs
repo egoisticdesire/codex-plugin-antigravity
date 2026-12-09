@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { canConnectLocalSockets, initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { clearBrokerSession, loadBrokerSession, sendBrokerShutdown, teardownBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { listJobs } from "../plugins/codex/scripts/lib/state.mjs";
+import { listJobs, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MCP_SERVER = path.join(ROOT, "plugins", "codex", "scripts", "mcp-server.mjs");
@@ -27,6 +27,7 @@ function startMcpHarness(env, cwd = ROOT) {
   const pending = new Map();
   const notifications = [];
   const rawResponses = [];
+  const rawBatches = [];
   let stderr = "";
 
   const exitPromise = new Promise((resolve) => {
@@ -56,7 +57,9 @@ function startMcpHarness(env, cwd = ROOT) {
         continue;
       }
       const message = JSON.parse(line);
-      if (message.id !== undefined && message.id !== null) {
+      if (Array.isArray(message)) {
+        rawBatches.push(message);
+      } else if (message.id !== undefined && message.id !== null) {
         rawResponses.push(message);
         const handler = pending.get(message.id);
         if (handler) {
@@ -96,6 +99,7 @@ function startMcpHarness(env, cwd = ROOT) {
     child,
     notifications,
     rawResponses,
+    rawBatches,
     getStderr: () => stderr,
     request,
     notify,
@@ -448,4 +452,157 @@ test("mcp-server rejects invalid JSON-RPC envelopes and aborts slow foreground c
     harness.rawResponses.some((entry) => entry.id === 902),
     false
   );
+});
+
+test("MCP server rejects id: null, handles JSON-RPC 2.0 batches, rejects missing cwd, and flags failed codex_result", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  initGitRepo(repo);
+
+  const harness = startMcpHarness(buildEnv(binDir), repo);
+  t.after(async () => {
+    if (harness.child.exitCode === null) {
+      harness.child.kill("SIGTERM");
+    }
+  });
+
+  await harness.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" }
+  });
+  harness.notify("notifications/initialized", {});
+
+  harness.sendRaw({ jsonrpc: "2.0", id: null, method: "ping" });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const nullIdErr = harness.notifications.find(
+    (entry) => entry.error?.code === -32600 && /request id/i.test(entry.error?.message ?? "")
+  );
+  assert.ok(nullIdErr);
+
+  // Notification-only batch must produce zero responses.
+  harness.sendRaw([{ jsonrpc: "2.0", method: "notifications/initialized" }]);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(harness.rawBatches.length, 0);
+
+  // Empty batch returns a single -32600 error object.
+  harness.sendRaw([]);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const emptyBatchErr = harness.notifications.find(
+    (entry) => entry.error?.code === -32600 && /Invalid JSON-RPC request/i.test(entry.error?.message ?? "")
+  );
+  assert.ok(emptyBatchErr);
+
+  // Mixed batch returns one array with only request responses.
+  harness.sendRaw([
+    { jsonrpc: "2.0", id: 951, method: "ping" },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 952, method: "unknown/method" }
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(harness.rawBatches.length, 1);
+  const batch = harness.rawBatches[0];
+  assert.equal(batch.length, 2);
+  assert.deepEqual(
+    batch.find((item) => item.id === 951)?.result,
+    {}
+  );
+  assert.equal(batch.find((item) => item.id === 952)?.error?.code, -32601);
+
+  const badCwdResponse = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: {
+      cwd: path.join(repo, "does-not-exist"),
+      prompt: "inspect"
+    }
+  });
+  assert.equal(badCwdResponse.result.isError, true);
+  assert.match(badCwdResponse.result.content[0].text, /Workspace directory does not exist/);
+
+  const failedJob = {
+    id: "task-failed-mcp",
+    kind: "task",
+    title: "Failed MCP Task",
+    jobClass: "task",
+    status: "failed",
+    phase: "failed",
+    workspaceRoot: repo,
+    errorMessage: "Build failed.",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:05.000Z",
+    result: {
+      rawOutput: "Partial log."
+    }
+  };
+  writeJobFile(repo, failedJob.id, failedJob);
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [failedJob]
+  });
+
+  const failedResultResponse = await harness.request("tools/call", {
+    name: "codex_result",
+    arguments: {
+      cwd: repo,
+      jobId: "task-failed-mcp"
+    }
+  });
+  assert.equal(failedResultResponse.result.isError, true);
+  assert.match(failedResultResponse.result.content[0].text, /^Codex task failed: Build failed\./);
+  assert.match(failedResultResponse.result.content[0].text, /Partial output:\nPartial log\./);
+
+  const closeExit = await harness.close();
+  assert.equal(closeExit.code, 0, harness.getStderr());
+});
+
+test("MCP server rejects scalar params, batched initialize, and incomplete initialize params", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  initGitRepo(repo);
+
+  const harness = startMcpHarness(buildEnv(binDir), repo);
+  t.after(async () => {
+    if (harness.child.exitCode === null) {
+      harness.child.kill("SIGTERM");
+    }
+  });
+
+  // Incomplete initialize params must fail with -32602.
+  const badInit = await harness.request("initialize", { protocolVersion: "2025-03-26" });
+  assert.equal(badInit.error?.code, -32602);
+
+  // Valid initialize succeeds.
+  const goodInit = await harness.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" }
+  });
+  assert.equal(goodInit.result.protocolVersion, "2025-03-26");
+  harness.notify("notifications/initialized", {});
+
+  // Scalar params on ping must fail with -32602.
+  const scalarParamsResp = await harness.request("ping", "invalid-scalar");
+  assert.equal(scalarParamsResp.error?.code, -32602);
+
+  // Batched initialize must fail with -32600.
+  const batchesBefore = harness.rawBatches.length;
+  harness.sendRaw([
+    {
+      jsonrpc: "2.0",
+      id: 975,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", clientInfo: { name: "batch", version: "1.0" } }
+    }
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(harness.rawBatches.length, batchesBefore + 1);
+  assert.equal(harness.rawBatches[batchesBefore][0]?.id, 975);
+  assert.equal(harness.rawBatches[batchesBefore][0]?.error?.code, -32600);
+
+  const closeExit = await harness.close();
+  assert.equal(closeExit.code, 0, harness.getStderr());
 });

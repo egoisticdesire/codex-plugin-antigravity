@@ -74,3 +74,16 @@ test("bump-version check mode reports stale metadata", () => {
   assert.match(result.stderr, /plugins\/codex\/plugin\.json version/);
   assert.match(result.stderr, /package-lock\.json version/);
 });
+
+test("bump-version leaves earlier manifests untouched when a later manifest fails to read", () => {
+  const root = makeVersionFixture();
+  fs.unlinkSync(path.join(root, "plugins", "codex", "plugin.json"));
+
+  const result = run("node", [SCRIPT, "--root", root, "9.9.9"], {
+    cwd: ROOT
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.equal(readJson(path.join(root, "package.json")).version, "1.0.2");
+  assert.equal(readJson(path.join(root, "package-lock.json")).version, "1.0.2");
+});

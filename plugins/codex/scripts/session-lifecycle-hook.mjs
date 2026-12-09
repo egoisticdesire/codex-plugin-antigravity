@@ -7,6 +7,7 @@ import process from "node:process";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 import {
+  clearBrokerSession,
   clearBrokerSessionIfMatching,
   LOG_FILE_ENV,
   loadBrokerSession,
@@ -16,8 +17,9 @@ import {
   teardownBrokerSession,
   withBrokerLock
 } from "./lib/broker-lifecycle.mjs";
+import { isTrackedProcessStillSame, reconcileStaleJobs } from "./lib/companion-service.mjs";
 import { terminateProcessTree } from "./lib/process.mjs";
-import { resolveStateFile, updateState } from "./lib/state.mjs";
+import { listJobs, resolveStateFile, updateState } from "./lib/state.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
@@ -56,6 +58,7 @@ async function cleanupStaleBrokerSession(cwd) {
   await withBrokerLock(cwd, async () => {
     const brokerSession = loadBrokerSession(cwd);
     if (!brokerSession) {
+      clearBrokerSession(cwd);
       return;
     }
 
@@ -78,6 +81,7 @@ async function cleanupStaleBrokerSession(cwd) {
       logFile: brokerSession.logFile ?? null,
       sessionDir: brokerSession.sessionDir ?? null,
       pid: brokerSession.pid ?? null,
+      pidStartTime: brokerSession.pidStartTime ?? null,
       killProcess: terminateProcessTree
     });
     clearBrokerSessionIfMatching(cwd, brokerSession.endpoint);
@@ -104,11 +108,14 @@ function cleanupSessionJobs(cwd, sessionId) {
 
     for (const job of removedJobs) {
       const stillRunning = job.status === "queued" || job.status === "running";
-      if (!stillRunning) {
+      if (!stillRunning || job.executionMode === "in-process") {
+        continue;
+      }
+      if (!isTrackedProcessStillSame(job.pid, job.pidStartTime)) {
         continue;
       }
       try {
-        terminateProcessTree(job.pid ?? Number.NaN);
+        terminateProcessTree(job.pid);
       } catch {
         // Ignore teardown failures during session shutdown.
       }
@@ -145,18 +152,51 @@ async function handleSessionEnd(input) {
       const sessionDir = brokerSession?.sessionDir ?? null;
       const pid = brokerSession?.pid ?? null;
 
-      if (brokerEndpoint) {
-        await sendBrokerShutdown(brokerEndpoint);
+      const workspaceRoot = resolveWorkspaceRoot(cwd);
+      try {
+        reconcileStaleJobs(workspaceRoot);
+      } catch {
+        // Ignore corrupt job state during session shutdown.
       }
 
       cleanupSessionJobs(cwd, sessionId);
+      let hasOtherActiveJobs = false;
+      try {
+        hasOtherActiveJobs = listJobs(workspaceRoot).some(
+          (job) => (job.status === "queued" || job.status === "running") && (!sessionId || job.sessionId !== sessionId)
+        );
+      } catch {
+        hasOtherActiveJobs = false;
+      }
+      if (hasOtherActiveJobs) {
+        return;
+      }
+
+      let permissionDenied = false;
+      let forceKillWindows = false;
+      if (brokerEndpoint) {
+        const shutdownOutcome = await sendBrokerShutdown(brokerEndpoint).catch(() => ({
+          sent: false,
+          permissionDenied: false,
+          connected: false
+        }));
+        permissionDenied = Boolean(shutdownOutcome?.permissionDenied);
+        forceKillWindows =
+          process.platform === "win32" && Boolean(shutdownOutcome?.connected && !shutdownOutcome?.sent);
+      }
+      if (permissionDenied) {
+        return;
+      }
+
       teardownBrokerSession({
         endpoint: brokerEndpoint,
         pidFile,
         logFile,
         sessionDir,
         pid,
-        killProcess: terminateProcessTree
+        pidStartTime: brokerSession?.pidStartTime ?? null,
+        killProcess: terminateProcessTree,
+        forceKill: forceKillWindows
       });
       clearBrokerSessionIfMatching(cwd, brokerEndpoint);
     });

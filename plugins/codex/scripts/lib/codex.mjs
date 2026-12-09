@@ -22,7 +22,9 @@
  *   rejectCompletion: (error: unknown) => void,
  *   finalTurn: Turn | null,
  *   completed: boolean,
+ *   aborted: boolean,
  *   finalAnswerSeen: boolean,
+ *   sawSubagentActivity: boolean,
  *   pendingCollaborations: Set<string>,
  *   activeSubagentTurns: Set<string>,
  *   completionTimer: ReturnType<typeof setTimeout> | null,
@@ -47,6 +49,9 @@ import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "antigravity_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
+const INFERRED_COMPLETION_GRACE_MS = 750;
+const TURN_INTERRUPT_TIMEOUT_MS = 4000;
+const AUTH_STATUS_REQUEST_TIMEOUT_MS = 10000;
 const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 
@@ -289,8 +294,13 @@ function describeStartedItem(state, item) {
           : `Starting collaboration tool: ${item.tool}.`;
       return { message: summary, phase: "investigating" };
     }
-    case "webSearch":
-      return { message: `Searching: ${shorten(item.query, 96)}`, phase: "investigating" };
+    case "webSearch": {
+      const query = shorten(item.query, 96);
+      return {
+        message: query ? `Searching: ${query}` : "Searching the web.",
+        phase: "investigating"
+      };
+    }
     default:
       return null;
   }
@@ -349,7 +359,9 @@ function createTurnCaptureState(threadId, options = {}) {
     rejectCompletion,
     finalTurn: null,
     completed: false,
+    aborted: false,
     finalAnswerSeen: false,
+    sawSubagentActivity: false,
     pendingCollaborations: new Set(),
     activeSubagentTurns: new Set(),
     completionTimer: null,
@@ -384,6 +396,11 @@ function completeTurn(state, turn = null, options = {}) {
     if (!state.turnId) {
       state.turnId = turn.id;
     }
+    if (turn.status === "completed") {
+      state.error = null;
+    } else {
+      state.error = state.error ?? turn.error ?? null;
+    }
   } else if (!state.finalTurn) {
     state.finalTurn = {
       id: state.turnId ?? "inferred-turn",
@@ -398,8 +415,9 @@ function completeTurn(state, turn = null, options = {}) {
   state.resolveCompletion(state);
 }
 
+/** Schedules inferred turn completion only after subagent collaboration activity drains. */
 function scheduleInferredCompletion(state) {
-  if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+  if (!state.sawSubagentActivity || state.completed || state.finalTurn || !state.finalAnswerSeen) {
     return;
   }
 
@@ -410,14 +428,14 @@ function scheduleInferredCompletion(state) {
   clearCompletionTimer(state);
   state.completionTimer = setTimeout(() => {
     state.completionTimer = null;
-    if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+    if (!state.sawSubagentActivity || state.completed || state.finalTurn || !state.finalAnswerSeen) {
       return;
     }
     if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
       return;
     }
     completeTurn(state, null, { inferred: true });
-  }, 250);
+  }, INFERRED_COMPLETION_GRACE_MS);
   state.completionTimer.unref?.();
 }
 
@@ -426,6 +444,9 @@ function belongsToTurn(state, message) {
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
     return false;
   }
+  if (message.method === "turn/started" && messageThreadId !== state.threadId) {
+    return true;
+  }
   const trackedTurnId = state.threadTurnIds.get(messageThreadId) ?? null;
   const messageTurnId = extractTurnId(message);
   return trackedTurnId === null || messageTurnId === null || messageTurnId === trackedTurnId;
@@ -433,6 +454,7 @@ function belongsToTurn(state, message) {
 
 function recordItem(state, item, lifecycle, threadId = null) {
   if (item.type === "collabAgentToolCall") {
+    state.sawSubagentActivity = true;
     if (!threadId || threadId === state.threadId) {
       if (lifecycle === "started" || item.status === "inProgress") {
         state.pendingCollaborations.add(item.id);
@@ -518,6 +540,9 @@ function recordItem(state, item, lifecycle, threadId = null) {
 function applyTurnNotification(state, message) {
   switch (message.method) {
     case "thread/started":
+      if (message.params.thread.id && message.params.thread.id !== state.threadId) {
+        state.sawSubagentActivity = true;
+      }
       registerThread(state, message.params.thread.id, {
         threadName: message.params.thread.name,
         name: message.params.thread.name,
@@ -534,6 +559,7 @@ function applyTurnNotification(state, message) {
       registerThread(state, message.params.threadId);
       state.threadTurnIds.set(message.params.threadId, message.params.turn.id);
       if ((message.params.threadId ?? null) !== state.threadId) {
+        state.sawSubagentActivity = true;
         state.activeSubagentTurns.add(message.params.threadId);
       }
       emitProgress(
@@ -562,13 +588,20 @@ function applyTurnNotification(state, message) {
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
       }
       break;
-    case "error":
-      state.error = message.params.error;
-      emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
+    case "error": {
+      const errorThreadId = message.params.threadId ?? null;
+      if (errorThreadId === state.threadId && !message.params.willRetry) {
+        state.error = message.params.error;
+        emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
+      } else {
+        emitProgress(state.onProgress, `Codex notice: ${message.params.error.message}`, null);
+      }
       break;
+    }
     case "turn/completed":
       if ((message.params.threadId ?? null) !== state.threadId) {
         state.activeSubagentTurns.delete(message.params.threadId);
+        state.threadTurnIds.delete(message.params.threadId);
         scheduleInferredCompletion(state);
         break;
       }
@@ -592,6 +625,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   const previousHandler = client.notificationHandler;
 
   let interruptSent = false;
+  let directCloseScheduled = false;
   const sendTurnInterruptOnce = () => {
     if (interruptSent || !state.turnId) {
       return;
@@ -600,16 +634,23 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     void client.request("turn/interrupt", { threadId: state.threadId, turnId: state.turnId }).catch(() => {});
   };
 
+  const scheduleDirectCloseOnAbort = () => {
+    if (client.transport !== "direct" || directCloseScheduled) {
+      return;
+    }
+    directCloseScheduled = true;
+    setTimeout(() => {
+      void client.close().catch(() => {});
+    }, 300).unref?.();
+  };
+
   const onAbort = () => {
     if (state.completed) {
       return;
     }
+    state.aborted = true;
     sendTurnInterruptOnce();
-    if (client.transport === "direct") {
-      setTimeout(() => {
-        void client.close().catch(() => {});
-      }, 300).unref?.();
-    }
+    scheduleDirectCloseOnAbort();
     state.completed = true;
     clearCompletionTimer(state);
     state.rejectCompletion(createAbortError());
@@ -648,19 +689,27 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   });
 
   try {
-    const response = await startRequest();
-    options.onResponse?.(response, state);
-    state.turnId = response.turn?.id ?? null;
-    if (state.turnId) {
-      state.threadTurnIds.set(state.threadId, state.turnId);
-    }
-    if (signal?.aborted) {
+    const startPromise = Promise.resolve().then(() => startRequest());
+    startPromise.then(
+      (response) => {
+        options.onResponse?.(response, state);
+        const resolvedTurnId = response.turn?.id ?? null;
+        if (resolvedTurnId && !state.turnId) {
+          state.turnId = resolvedTurnId;
+          state.threadTurnIds.set(state.threadId, resolvedTurnId);
+        }
+        if (signal?.aborted || state.aborted) {
+          sendTurnInterruptOnce();
+          scheduleDirectCloseOnAbort();
+        }
+      },
+      () => {}
+    );
+
+    const response = await Promise.race([startPromise, state.completion]);
+    if (signal?.aborted || state.aborted) {
       sendTurnInterruptOnce();
-      if (client.transport === "direct") {
-        setTimeout(() => {
-          void client.close().catch(() => {});
-        }, 300).unref?.();
-      }
+      scheduleDirectCloseOnAbort();
       throw createAbortError();
     }
     for (const message of state.bufferedNotifications) {
@@ -692,7 +741,7 @@ async function withAppServer(cwd, fn, options = {}) {
   throwIfAborted(signal);
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd);
+    client = await CodexAppServerClient.connect(cwd, { signal });
     throwIfAborted(signal);
     const result = await fn(client);
     await client.close();
@@ -716,7 +765,7 @@ async function withAppServer(cwd, fn, options = {}) {
       throw error;
     }
 
-    const directClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+    const directClient = await CodexAppServerClient.connect(cwd, { disableBroker: true, signal });
     try {
       throwIfAborted(signal);
       return await fn(directClient);
@@ -864,14 +913,26 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
 
 async function getCodexAuthStatusFromClient(client, cwd) {
   try {
-    const accountResponse = await client.request("account/read", { refreshToken: false });
-    const configResponse = await client.request("config/read", {
-      includeLayers: false,
-      cwd
-    });
+    const accountResponse = await client.request(
+      "account/read",
+      { refreshToken: false },
+      { timeoutMs: AUTH_STATUS_REQUEST_TIMEOUT_MS }
+    );
+    const configResponse = await client.request(
+      "config/read",
+      {
+        includeLayers: false,
+        cwd
+      },
+      { timeoutMs: AUTH_STATUS_REQUEST_TIMEOUT_MS }
+    );
 
     return buildAppServerAuthStatus(accountResponse, configResponse);
   } catch (error) {
+    const rpcCode = /** @type {Error & { rpcCode?: number }} */ (error)?.rpcCode;
+    if (client.transport === "broker" && rpcCode === BROKER_BUSY_RPC_CODE) {
+      throw error;
+    }
     return buildAuthStatus({
       loggedIn: false,
       detail: error instanceof Error ? error.message : String(error),
@@ -954,6 +1015,24 @@ export async function getCodexAuthStatus(cwd, options = {}) {
     });
     return await getCodexAuthStatusFromClient(client, cwd);
   } catch (error) {
+    const rpcCode = /** @type {Error & { rpcCode?: number }} */ (error)?.rpcCode;
+    if (rpcCode === BROKER_BUSY_RPC_CODE) {
+      await client?.close().catch(() => {});
+      client = null;
+      try {
+        client = await CodexAppServerClient.connect(cwd, {
+          env: options.env,
+          disableBroker: true
+        });
+        return await getCodexAuthStatusFromClient(client, cwd);
+      } catch (directError) {
+        return buildAuthStatus({
+          loggedIn: false,
+          detail: directError instanceof Error ? directError.message : String(directError),
+          source: "app-server"
+        });
+      }
+    }
     return buildAuthStatus({
       loggedIn: false,
       detail: error instanceof Error ? error.message : String(error),
@@ -966,6 +1045,7 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
+/** Sends turn/interrupt through an existing shared app-server broker without spawning a cold process. */
 export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
   if (!threadId || !turnId) {
     return {
@@ -976,20 +1056,23 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     };
   }
 
-  const availability = getCodexAvailability(cwd);
-  if (!availability.available) {
+  const activeBrokerEndpoint = process.env[BROKER_ENDPOINT_ENV] || loadBrokerSession(cwd)?.endpoint || null;
+  if (!activeBrokerEndpoint) {
     return {
       attempted: false,
       interrupted: false,
       transport: null,
-      detail: availability.detail
+      detail: "No active app-server broker session found."
     };
   }
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
-    await client.request("turn/interrupt", { threadId, turnId });
+    client = await CodexAppServerClient.connect(cwd, {
+      reuseExistingBroker: true,
+      allowDirectFallback: false
+    });
+    await client.request("turn/interrupt", { threadId, turnId }, { timeoutMs: TURN_INTERRUPT_TIMEOUT_MS });
     return {
       attempted: true,
       interrupted: true,
@@ -1055,13 +1138,14 @@ export async function runAppServerReview(cwd, options = {}) {
 
       return {
         status: buildResultStatus(turnState),
+        turnStatus: turnState.finalTurn?.status ?? null,
         threadId: turnState.threadId,
         sourceThreadId,
         turnId: turnState.turnId,
         reviewText: turnState.reviewText,
         reasoningSummary: turnState.reasoningSummary,
         turn: turnState.finalTurn,
-        error: turnState.error,
+        error: turnState.error ?? turnState.finalTurn?.error ?? null,
         stderr: cleanCodexStderr(client.stderr)
       };
     },
@@ -1088,6 +1172,14 @@ export async function runAppServerTurn(cwd, options = {}) {
           ephemeral: false
         });
         threadId = response.thread.id;
+        const hasActiveTurn =
+          response.thread?.status?.type === "active" ||
+          (Array.isArray(response.thread?.turns) && response.thread.turns.some((turn) => turn?.status === "inProgress"));
+        if (hasActiveTurn) {
+          throw new Error(
+            `Codex thread ${threadId} has an active turn. Wait for the turn to finish or cancel it before resuming the thread.`
+          );
+        }
       } else {
         emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
         const response = await startThread(client, cwd, {
@@ -1128,12 +1220,13 @@ export async function runAppServerTurn(cwd, options = {}) {
 
       return {
         status: buildResultStatus(turnState),
+        turnStatus: turnState.finalTurn?.status ?? null,
         threadId,
         turnId: turnState.turnId,
         finalMessage: turnState.lastAgentMessage,
         reasoningSummary: turnState.reasoningSummary,
         turn: turnState.finalTurn,
-        error: turnState.error,
+        error: turnState.error ?? turnState.finalTurn?.error ?? null,
         stderr: cleanCodexStderr(client.stderr),
         fileChanges: turnState.fileChanges,
         touchedFiles: collectTouchedFiles(turnState.fileChanges),
@@ -1174,7 +1267,7 @@ export function parseStructuredOutput(rawOutput, fallback = {}) {
   if (!rawOutput) {
     return {
       parsed: null,
-      parseError: fallback.failureMessage ?? "Codex did not return a final structured message.",
+      parseError: fallback.failureMessage || "Codex did not return a final structured message.",
       rawOutput: rawOutput ?? "",
       ...fallback
     };

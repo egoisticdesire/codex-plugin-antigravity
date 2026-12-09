@@ -66,16 +66,20 @@ export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_
     return [];
   }
 
-  const lines = fs
-    .readFileSync(logFile, "utf8")
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter(Boolean)
-    .filter((line) => line.startsWith("["))
-    .map(stripLogPrefix)
-    .filter((line) => line && !isProgressBlockTitle(line));
+  try {
+    const lines = fs
+      .readFileSync(logFile, "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd())
+      .filter(Boolean)
+      .filter((line) => line.startsWith("["))
+      .map(stripLogPrefix)
+      .filter((line) => line && !isProgressBlockTitle(line));
 
-  return lines.slice(-maxLines);
+    return lines.slice(-maxLines);
+  } catch {
+    return [];
+  }
 }
 
 function formatElapsedDuration(startValue, endValue = null) {
@@ -191,7 +195,9 @@ export function readStoredJob(workspaceRoot, jobId) {
   return readJobFile(jobFile);
 }
 
-function matchJobReference(jobs, reference, predicate = () => true) {
+/** Resolves a unique job or prefix match, optionally returning null instead of throwing when absent. */
+function matchJobReference(jobs, reference, predicate = () => true, options = {}) {
+  const throwOnMissing = options.throwOnMissing !== false;
   const filtered = jobs.filter(predicate);
   if (!reference) {
     return filtered[0] ?? null;
@@ -208,6 +214,10 @@ function matchJobReference(jobs, reference, predicate = () => true) {
   }
   if (prefixMatches.length > 1) {
     throw new Error(`Job reference "${reference}" is ambiguous. Use a longer job id.`);
+  }
+
+  if (!throwOnMissing) {
+    return null;
   }
 
   throw new Error(`No job found for "${reference}". Run /codex-status to list known jobs.`);
@@ -265,14 +275,20 @@ export function resolveResultJob(cwd, reference, options = {}) {
   const selected = matchJobReference(
     jobs,
     reference,
-    (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled"
+    (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled",
+    { throwOnMissing: false }
   );
 
   if (selected) {
     return { workspaceRoot, job: selected };
   }
 
-  const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
+  const active = matchJobReference(
+    jobs,
+    reference,
+    (job) => job.status === "queued" || job.status === "running",
+    { throwOnMissing: false }
+  );
   if (active) {
     throw new Error(`Job ${active.id} is still ${active.status}. Check /codex-status and try again once it finishes.`);
   }
@@ -284,13 +300,14 @@ export function resolveResultJob(cwd, reference, options = {}) {
   throw new Error("No finished Codex jobs found for this repository yet.");
 }
 
+/** Finds an active queued or running job eligible for cancellation. */
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   if (reference) {
-    const selected = matchJobReference(activeJobs, reference);
+    const selected = matchJobReference(activeJobs, reference, () => true, { throwOnMissing: false });
     if (!selected) {
       throw new Error(`No active job found for "${reference}".`);
     }

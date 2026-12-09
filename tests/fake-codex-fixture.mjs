@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
-import { writeExecutable } from "./helpers.mjs";
+import { getEnvPath, withEnvPath, writeExecutable } from "./helpers.mjs";
 
 export function installFakeCodex(binDir, behavior = "review-ok") {
   const statePath = path.join(binDir, "fake-codex-state.json");
@@ -40,6 +40,7 @@ function now() {
 }
 
 function buildThread(thread) {
+  const isActiveResumeBehavior = BEHAVIOR === "resume-active-thread";
   return {
     id: thread.id,
     preview: thread.preview || "",
@@ -47,7 +48,7 @@ function buildThread(thread) {
     modelProvider: "openai",
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,
-    status: { type: "idle" },
+    status: isActiveResumeBehavior ? { type: "active", activeFlags: [] } : { type: "idle" },
     path: null,
     cwd: thread.cwd,
     cliVersion: "fake-codex",
@@ -56,7 +57,7 @@ function buildThread(thread) {
     agentRole: null,
     gitInfo: null,
     name: thread.name || null,
-    turns: []
+    turns: isActiveResumeBehavior ? [buildTurn("turn-active-1", "inProgress")] : []
   };
 }
 
@@ -176,6 +177,10 @@ function nativeReviewText(target) {
 }
 
 function structuredReviewPayload(prompt) {
+  if (BEHAVIOR === "invalid-json") {
+    return "not valid json";
+  }
+
   if (prompt.includes("adversarial software review")) {
     if (BEHAVIOR === "adversarial-clean") {
       return JSON.stringify({
@@ -203,10 +208,6 @@ function structuredReviewPayload(prompt) {
       ],
       next_steps: ["Add an empty-state test."]
     });
-  }
-
-  if (BEHAVIOR === "invalid-json") {
-    return "not valid json";
   }
 
   return JSON.stringify({
@@ -348,6 +349,17 @@ rl.on("line", (line) => {
         }
         const turnId = nextTurnId(state);
         send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
+        if (BEHAVIOR === "turn-error-failed") {
+          send({ method: "turn/started", params: { threadId: reviewThread.id, turn: buildTurn(turnId) } });
+          send({
+            method: "turn/completed",
+            params: {
+              threadId: reviewThread.id,
+              turn: buildTurn(turnId, "failed", { message: "Provider rate limit exceeded" })
+            }
+          });
+          break;
+        }
         emitTurnCompleted(reviewThread.id, turnId, [
           {
             started: { type: "enteredReviewMode", id: turnId, review: "current changes" }
@@ -393,6 +405,75 @@ rl.on("line", (line) => {
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
           : taskPayload(prompt, thread.name && thread.name.startsWith("Codex Companion Task") && prompt.includes("Continue from the current thread state"));
+
+        if (BEHAVIOR === "with-async-subagent") {
+          const subThread = nextThread(state, thread.cwd, true);
+          const subThreadRecord = ensureThread(state, subThread.id);
+          subThreadRecord.name = "async-challenger";
+          saveState(state);
+          const subTurnId = nextTurnId(state);
+
+          send({ method: "thread/started", params: { thread: { ...buildThread(subThreadRecord), name: "async-challenger", agentNickname: "async-challenger" } } });
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          send({
+            method: "item/started",
+            params: {
+              threadId: thread.id,
+              turnId,
+              item: {
+                type: "collabAgentToolCall",
+                id: "collab_" + turnId,
+                tool: "wait",
+                status: "inProgress",
+                senderThreadId: thread.id,
+                receiverThreadIds: [subThread.id],
+                prompt: "Challenge async",
+                model: null,
+                reasoningEffort: null,
+                agentsStates: {
+                  [subThread.id]: { status: "inProgress", message: "Working" }
+                }
+              }
+            }
+          });
+          send({ method: "turn/started", params: { threadId: subThread.id, turn: buildTurn(subTurnId) } });
+          setTimeout(() => {
+            send({ method: "turn/completed", params: { threadId: subThread.id, turn: buildTurn(subTurnId, "completed") } });
+            setTimeout(() => {
+              send({
+                method: "item/completed",
+                params: {
+                  threadId: thread.id,
+                  turnId,
+                  item: {
+                    type: "collabAgentToolCall",
+                    id: "collab_" + turnId,
+                    tool: "wait",
+                    status: "completed",
+                    senderThreadId: thread.id,
+                    receiverThreadIds: [subThread.id],
+                    prompt: "Challenge async",
+                    model: null,
+                    reasoningEffort: null,
+                    agentsStates: {
+                      [subThread.id]: { status: "completed", message: "Finished" }
+                    }
+                  }
+                }
+              });
+              send({
+                method: "item/completed",
+                params: {
+                  threadId: thread.id,
+                  turnId,
+                  item: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" }
+                }
+              });
+              send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+            }, 60);
+          }, 60);
+          break;
+        }
 
         if (
           BEHAVIOR === "with-subagent" ||
@@ -521,7 +602,16 @@ rl.on("line", (line) => {
           }
         ];
 
-	        if (BEHAVIOR === "interruptible-slow-task") {
+	        if (BEHAVIOR === "turn-error-failed") {
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          send({
+	            method: "turn/completed",
+	            params: {
+	              threadId: thread.id,
+	              turn: buildTurn(turnId, "failed", { message: "Provider quota exceeded" })
+	            }
+	          });
+	        } else if (BEHAVIOR === "interruptible-slow-task") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const timer = setTimeout(() => {
 	            if (!interruptibleTurns.has(turnId)) {
@@ -587,9 +677,8 @@ rl.on("line", (line) => {
 
 export function buildEnv(binDir) {
   const sep = process.platform === "win32" ? ";" : ":";
-  return {
-    ...process.env,
-    CODEX_COMPANION_BROKER_IDLE_MS: process.env.CODEX_COMPANION_BROKER_IDLE_MS ?? "10000",
-    PATH: `${binDir}${sep}${process.env.PATH}`
-  };
+  const currentPath = getEnvPath(process.env);
+  return withEnvPath(`${binDir}${sep}${currentPath}`, process.env, {
+    CODEX_COMPANION_BROKER_IDLE_MS: process.env.CODEX_COMPANION_BROKER_IDLE_MS ?? "10000"
+  });
 }

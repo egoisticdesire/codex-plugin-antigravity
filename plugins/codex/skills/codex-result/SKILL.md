@@ -13,4 +13,4 @@ Retrieve the final stored output for a finished Codex job (`[job-id]`).
    - `ServerName`: `"codex_companion"`
    - `ToolName`: `"codex_result"`
    - `Arguments`: `{ cwd, jobId, sessionId }` (omit `jobId` to get the latest finished job). When no job ID is specified, pass `sessionId` if known to scope job selection to the current conversation.
-2. Present the full output verbatim to the user. Preserve job ID, status, verdict, summary, findings, file paths, line numbers, errors, `Codex session ID`, and `codex resume <session-id>` command.
+2. Present the full output verbatim to the user. Preserve job ID, status, verdict, summary, findings, file paths, line numbers, errors, and `Codex session ID`. Preserve the `codex resume <session-id>` command when present.

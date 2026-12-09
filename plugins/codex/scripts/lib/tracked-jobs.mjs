@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
+import { getProcessIdentity } from "./process.mjs";
 import { readJobFile, resolveJobFile, resolveJobLogFile, updateState, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
@@ -146,9 +147,17 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
     if (stderr && stderrMessage) {
       process.stderr.write(`[codex] ${stderrMessage}\n`);
     }
-    appendLogLine(logFile, event.message);
-    appendLogBlock(logFile, event.logTitle, event.logBody);
-    onEvent?.(event);
+    try {
+      appendLogLine(logFile, event.message);
+      appendLogBlock(logFile, event.logTitle, event.logBody);
+    } catch (error) {
+      process.stderr.write(`[codex] Failed to append job log: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+    try {
+      onEvent?.(event);
+    } catch (error) {
+      process.stderr.write(`[codex] Progress observer failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
   };
 }
 
@@ -160,8 +169,8 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
   return readJobFile(jobFile);
 }
 
-/** Persists terminal job status only when the job was not cancelled mid-flight. */
-function persistFinalJobIfNotCancelled(workspaceRoot, jobId, patch, fullRecord) {
+/** Persists terminal job status unless already cancelled, converting requested interrupts cleanly. */
+function persistFinalJobIfNotCancelled(workspaceRoot, jobId, patch, fullRecord, options = {}) {
   let cancelled = false;
   updateState(workspaceRoot, (state) => {
     const timestamp = nowIso();
@@ -176,18 +185,57 @@ function persistFinalJobIfNotCancelled(workspaceRoot, jobId, patch, fullRecord) 
       cancelled = true;
       return;
     }
-    writeJobFile(workspaceRoot, jobId, fullRecord);
+
+    const cancelRequestedAt = storedJob?.cancelRequestedAt ?? existing?.cancelRequestedAt ?? null;
+    const isInterruptedOrFailed = fullRecord.status !== "completed" || options.turnStatus === "interrupted";
+    const resolvedFullRecord =
+      cancelRequestedAt && isInterruptedOrFailed
+        ? {
+            ...fullRecord,
+            status: "cancelled",
+            phase: "cancelled",
+            summary: "Cancelled by user.",
+            pid: null,
+            pidStartTime: null,
+            launcherPid: null,
+            launcherPidStartTime: null,
+            errorMessage: "Cancelled by user.",
+            rendered: null,
+            cancelledAt: fullRecord.completedAt ?? timestamp
+          }
+        : fullRecord;
+    const resolvedPatch =
+      cancelRequestedAt && isInterruptedOrFailed
+        ? {
+            ...patch,
+            status: "cancelled",
+            phase: "cancelled",
+            summary: "Cancelled by user.",
+            pid: null,
+            pidStartTime: null,
+            launcherPid: null,
+            launcherPidStartTime: null,
+            errorMessage: "Cancelled by user.",
+            cancelledAt: patch.completedAt ?? timestamp
+          }
+        : patch;
+
+    if (cancelRequestedAt && isInterruptedOrFailed) {
+      cancelled = true;
+    }
+
+    writeJobFile(workspaceRoot, jobId, resolvedFullRecord);
     if (index === -1) {
       state.jobs.unshift({
         createdAt: timestamp,
         updatedAt: timestamp,
-        ...patch
+        ...resolvedPatch
       });
       return;
     }
     state.jobs[index] = {
       ...existing,
-      ...patch,
+      ...resolvedPatch,
       updatedAt: timestamp
     };
   });
@@ -205,19 +253,27 @@ export function stripIndexRequestPayload(record) {
 
 export async function runTrackedJob(job, runner, options = {}) {
   const isInProcess = options.executionOwner === "in-process";
+  const rawProcessIdentity = getProcessIdentity(process.pid);
+  const ownerPidStartTime = typeof rawProcessIdentity === "string" && rawProcessIdentity ? rawProcessIdentity : null;
+  const workerPidStartTime = !isInProcess && ownerPidStartTime ? ownerPidStartTime : null;
   const runningRecord = {
     ...job,
     status: "running",
     startedAt: nowIso(),
     phase: "starting",
     ownerPid: process.pid,
+    ...(ownerPidStartTime ? { ownerPidStartTime } : {}),
     pid: isInProcess ? null : process.pid,
+    ...(workerPidStartTime ? { pidStartTime: workerPidStartTime } : {}),
+    launcherPid: null,
+    launcherPidStartTime: null,
     executionMode: isInProcess ? "in-process" : "worker",
     logFile: options.logFile ?? job.logFile ?? null
   };
   const runningIndexRecord = stripIndexRequestPayload(runningRecord);
 
   let preCancelledRecord = null;
+  let abortedBeforeStart = false;
   updateState(job.workspaceRoot, (state) => {
     const timestamp = nowIso();
     const index = state.jobs.findIndex((entry) => entry.id === job.id);
@@ -225,6 +281,42 @@ export async function runTrackedJob(job, runner, options = {}) {
     const storedJob = readStoredJobOrNull(job.workspaceRoot, job.id);
     if (existing?.status === "cancelled" || storedJob?.status === "cancelled") {
       preCancelledRecord = storedJob ?? existing;
+      return;
+    }
+
+    if (existing?.cancelRequestedAt || storedJob?.cancelRequestedAt || options.signal?.aborted) {
+      abortedBeforeStart = true;
+      if (existing || storedJob) {
+        const base = storedJob ?? existing;
+        const cancelledRecord = {
+          ...base,
+          status: "cancelled",
+          phase: "cancelled",
+          pid: null,
+          pidStartTime: null,
+          launcherPid: null,
+          launcherPidStartTime: null,
+          errorMessage: "Cancelled by user.",
+          completedAt: timestamp,
+          cancelledAt: timestamp
+        };
+        writeJobFile(job.workspaceRoot, job.id, cancelledRecord);
+        if (index !== -1) {
+          state.jobs[index] = {
+            ...existing,
+            status: "cancelled",
+            phase: "cancelled",
+            pid: null,
+            pidStartTime: null,
+            launcherPid: null,
+            launcherPidStartTime: null,
+            errorMessage: "Cancelled by user.",
+            completedAt: timestamp,
+            cancelledAt: timestamp,
+            updatedAt: timestamp
+          };
+        }
+      }
       return;
     }
 
@@ -245,7 +337,7 @@ export async function runTrackedJob(job, runner, options = {}) {
     };
   });
 
-  if (preCancelledRecord || options.signal?.aborted) {
+  if (preCancelledRecord || abortedBeforeStart || options.signal?.aborted) {
     return {
       exitStatus: 1,
       threadId: preCancelledRecord?.threadId ?? null,
@@ -261,13 +353,23 @@ export async function runTrackedJob(job, runner, options = {}) {
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
     const completedAt = nowIso();
+    const failureDetail =
+      completionStatus === "failed"
+        ? String(execution.payload?.failureMessage ?? execution.payload?.errorMessage ?? execution.summary ?? "").trim() ||
+          null
+        : null;
     const fullRecord = {
       ...runningRecord,
       status: completionStatus,
+      summary: execution.summary,
       threadId: execution.threadId ?? null,
       turnId: execution.turnId ?? null,
       pid: null,
+      pidStartTime: null,
+      launcherPid: null,
+      launcherPidStartTime: null,
       phase: completionStatus === "completed" ? "done" : "failed",
+      ...(failureDetail ? { errorMessage: failureDetail } : {}),
       completedAt,
       result: execution.payload,
       rendered: execution.rendered
@@ -279,13 +381,27 @@ export async function runTrackedJob(job, runner, options = {}) {
       turnId: execution.turnId ?? null,
       summary: execution.summary,
       phase: completionStatus === "completed" ? "done" : "failed",
+      ...(failureDetail ? { errorMessage: failureDetail } : {}),
       pid: null,
+      pidStartTime: null,
+      launcherPid: null,
+      launcherPidStartTime: null,
       completedAt
     };
-    if (persistFinalJobIfNotCancelled(job.workspaceRoot, job.id, patch, fullRecord)) {
-      appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
+    if (persistFinalJobIfNotCancelled(job.workspaceRoot, job.id, patch, fullRecord, { turnStatus: execution.turnStatus ?? null })) {
+      try {
+        appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
+      } catch (logError) {
+        process.stderr.write(
+          `[codex] Failed to append final output log: ${logError instanceof Error ? logError.message : String(logError)}\n`
+        );
+      }
+      return execution;
     }
-    return execution;
+    return {
+      ...execution,
+      cancelled: true
+    };
   } catch (error) {
     const cancelledBySignal = error?.name === "AbortError" || Boolean(options.signal?.aborted);
     const errorMessage = cancelledBySignal
@@ -302,6 +418,9 @@ export async function runTrackedJob(job, runner, options = {}) {
       phase: terminalStatus,
       errorMessage,
       pid: null,
+      pidStartTime: null,
+      launcherPid: null,
+      launcherPidStartTime: null,
       completedAt,
       ...(cancelledBySignal ? { cancelledAt: completedAt } : {}),
       logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
@@ -311,10 +430,15 @@ export async function runTrackedJob(job, runner, options = {}) {
       status: terminalStatus,
       phase: terminalStatus,
       pid: null,
+      pidStartTime: null,
+      launcherPid: null,
+      launcherPidStartTime: null,
       errorMessage,
       completedAt
     };
-    persistFinalJobIfNotCancelled(job.workspaceRoot, job.id, patch, fullRecord);
+    persistFinalJobIfNotCancelled(job.workspaceRoot, job.id, patch, fullRecord, {
+      turnStatus: cancelledBySignal ? "interrupted" : null
+    });
     throw error;
   }
 }

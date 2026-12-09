@@ -147,8 +147,9 @@ function checkVersions(root, expectedVersion) {
   return mismatches;
 }
 
+/** Updates all versioned manifests atomically after reading and validating every target first. */
 function bumpVersion(root, version) {
-  const changedFiles = [];
+  const preparedUpdates = [];
 
   for (const target of TARGETS) {
     const json = readJson(root, target.file);
@@ -159,12 +160,15 @@ function bumpVersion(root, version) {
     }
 
     if (JSON.stringify(json) !== before) {
-      writeJson(root, target.file, json);
-      changedFiles.push(target.file);
+      preparedUpdates.push({ file: target.file, json });
     }
   }
 
-  return changedFiles;
+  for (const update of preparedUpdates) {
+    writeJson(root, update.file, update.json);
+  }
+
+  return preparedUpdates.map((update) => update.file);
 }
 
 function main() {

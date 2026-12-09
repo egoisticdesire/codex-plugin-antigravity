@@ -2,7 +2,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
+import {
+  renderJobStatusReport,
+  renderNativeReviewResult,
+  renderReviewResult,
+  renderStoredJobResult,
+  renderTaskResult
+} from "../plugins/codex/scripts/lib/render.mjs";
 
 test("renderReviewResult degrades gracefully when JSON is missing required review fields", () => {
   const output = renderReviewResult(
@@ -101,4 +107,134 @@ test("renderStoredJobResult emits resume command and touched files for resumable
   );
   assert.match(nonResumable, /Codex session ID: thr_task_2/);
   assert.doesNotMatch(nonResumable, /Resume in Codex:/);
+});
+
+test("renderTaskResult and renderStoredJobResult report failure prefix while preserving partial output", () => {
+  const renderedFailure = renderTaskResult(
+    {
+      status: 1,
+      rawOutput: "Halfway analysis.",
+      failureMessage: "Rate limit exceeded."
+    },
+    { status: 1 }
+  );
+  assert.match(renderedFailure, /^Codex task failed: Rate limit exceeded\./);
+  assert.match(renderedFailure, /Partial output:\nHalfway analysis\./);
+
+  const storedFailure = renderStoredJobResult(
+    {
+      id: "task-failed",
+      status: "failed",
+      title: "Codex Task",
+      jobClass: "task",
+      errorMessage: "Worker exited."
+    },
+    {
+      status: "failed",
+      errorMessage: "Worker exited.",
+      result: {
+        rawOutput: "Partial step."
+      }
+    }
+  );
+  assert.match(storedFailure, /^Codex task failed: Worker exited\./);
+  assert.match(storedFailure, /Partial output:\nPartial step\./);
+});
+
+test("renderNativeReviewResult surfaces failure details and renderJobStatusReport skips resume hint for non-resumable jobs", () => {
+  const nativeFailure = renderNativeReviewResult(
+    {
+      status: 1,
+      stdout: "Halfway review note",
+      stderr: "",
+      failureMessage: "Quota exceeded"
+    },
+    { reviewLabel: "Review", targetLabel: "working tree diff" }
+  );
+  assert.match(nativeFailure, /Codex review failed: Quota exceeded/);
+  assert.match(nativeFailure, /Partial output:\n\nHalfway review note/);
+
+  const reviewStatus = renderJobStatusReport({
+    id: "review-status-1",
+    status: "completed",
+    kindLabel: "review",
+    title: "Codex Review",
+    jobClass: "review",
+    threadId: "thr_ephemeral_rev"
+  });
+  assert.doesNotMatch(reviewStatus, /Resume in Codex:/);
+
+  const stopGateStatus = renderJobStatusReport({
+    id: "task-stop-1",
+    status: "completed",
+    kindLabel: "task",
+    title: "Codex Task",
+    jobClass: "task",
+    resumable: false,
+    threadId: "thr_stop_gate"
+  });
+  assert.doesNotMatch(stopGateStatus, /Resume in Codex:/);
+
+  const resumableTaskStatus = renderJobStatusReport({
+    id: "task-res-1",
+    status: "completed",
+    kindLabel: "task",
+    title: "Codex Task",
+    jobClass: "task",
+    resumable: true,
+    threadId: "thr_res_task"
+  });
+  assert.match(resumableTaskStatus, /Resume in Codex: codex resume thr_res_task/);
+});
+
+test("renderStoredJobResult surfaces cancelled status and partial output instead of stale failure text", () => {
+  const cancelledTask = renderStoredJobResult(
+    {
+      id: "task-cancelled-1",
+      status: "cancelled",
+      title: "Codex Task",
+      jobClass: "task",
+      errorMessage: "Cancelled by user.",
+      threadId: "thr_cancel_task"
+    },
+    {
+      status: "cancelled",
+      threadId: "thr_cancel_task",
+      errorMessage: "Cancelled by user.",
+      rendered: "Codex task failed: interrupted\n",
+      result: {
+        rawOutput: "Partial step before interrupt.\n"
+      }
+    }
+  );
+  assert.match(cancelledTask, /# Codex Task/);
+  assert.match(cancelledTask, /Status: cancelled/);
+  assert.match(cancelledTask, /Cancelled by user\./);
+  assert.match(cancelledTask, /Partial output:\nPartial step before interrupt\./);
+  assert.doesNotMatch(cancelledTask, /^Codex task failed:/m);
+
+  const cancelledReview = renderStoredJobResult(
+    {
+      id: "review-cancelled-1",
+      status: "cancelled",
+      title: "Codex Adversarial Review",
+      jobClass: "review",
+      threadId: "thr_cancel_rev"
+    },
+    {
+      status: "cancelled",
+      jobClass: "review",
+      threadId: "thr_cancel_rev",
+      rendered: "# Codex Adversarial Review\n\nCodex did not return valid structured JSON.\n",
+      result: {
+        rawOutput: "{\"verdict\":",
+        parseError: "Unexpected end of JSON input",
+        result: null
+      }
+    }
+  );
+  assert.match(cancelledReview, /Status: cancelled/);
+  assert.match(cancelledReview, /Cancelled by user\./);
+  assert.doesNotMatch(cancelledReview, /unexpected review shape|did not return valid structured JSON/i);
+  assert.doesNotMatch(cancelledReview, /Resume in Codex:/);
 });

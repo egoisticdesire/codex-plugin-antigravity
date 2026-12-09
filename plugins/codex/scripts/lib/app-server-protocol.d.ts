@@ -59,6 +59,10 @@ export interface CodexAppServerClientOptions {
   brokerEndpoint?: string;
   disableBroker?: boolean;
   reuseExistingBroker?: boolean;
+  allowDirectFallback?: boolean;
+  signal?: AbortSignal | null;
+  connectTimeoutMs?: number;
+  initializeTimeoutMs?: number;
 }
 
 export interface AppServerMethodMap {

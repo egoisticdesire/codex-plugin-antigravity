@@ -4,8 +4,14 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { collectReviewContext, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import {
+  collectReviewContext,
+  detectDefaultBranch,
+  ensureGitRepository,
+  getWorkingTreeState,
+  resolveReviewTarget
+} from "../plugins/codex/scripts/lib/git.mjs";
+import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
 
 test("resolveReviewTarget prefers working tree when repo is dirty", () => {
   const cwd = makeTempDir();
@@ -133,13 +139,21 @@ test("collectReviewContext skips untracked directories in working tree review", 
   assert.match(context.content, /### \.agents\/worktrees\/agent-test\/\n\(skipped: directory\)/);
 });
 
-test("collectReviewContext skips broken untracked symlinks instead of crashing", () => {
+test("collectReviewContext skips broken untracked symlinks instead of crashing", (t) => {
   const cwd = makeTempDir();
   initGitRepo(cwd);
   fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
   run("git", ["add", "app.js"], { cwd });
   run("git", ["commit", "-m", "init"], { cwd });
-  fs.symlinkSync("missing-target", path.join(cwd, "broken-link"));
+  try {
+    fs.symlinkSync("missing-target", path.join(cwd, "broken-link"));
+  } catch (error) {
+    if (error?.code === "EPERM" || error?.code === "EACCES") {
+      t.skip(`symlink creation blocked (${error.code})`);
+      return;
+    }
+    throw error;
+  }
 
   const target = resolveReviewTarget(cwd, {});
   const context = collectReviewContext(cwd, target);
@@ -212,7 +226,7 @@ test("collectReviewContext keeps untracked file content in lightweight working t
   assert.match(context.content, /UNTRACKED_RISK_MARKER/);
 });
 
-test("collectReviewContext does not follow untracked symlinks outside the repository", () => {
+test("collectReviewContext does not follow untracked symlinks outside the repository", (t) => {
   const outerDir = makeTempDir();
   const secretPath = path.join(outerDir, "secret.txt");
   fs.writeFileSync(secretPath, "TOP_SECRET_EXTERNAL_TOKEN\n", "utf8");
@@ -222,7 +236,15 @@ test("collectReviewContext does not follow untracked symlinks outside the reposi
   fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
   run("git", ["add", "app.js"], { cwd });
   run("git", ["commit", "-m", "init"], { cwd });
-  fs.symlinkSync(secretPath, path.join(cwd, "leaked-link.txt"));
+  try {
+    fs.symlinkSync(secretPath, path.join(cwd, "leaked-link.txt"));
+  } catch (error) {
+    if (error?.code === "EPERM" || error?.code === "EACCES") {
+      t.skip(`symlink creation blocked (${error.code})`);
+      return;
+    }
+    throw error;
+  }
 
   const target = resolveReviewTarget(cwd, { scope: "working-tree" });
   const context = collectReviewContext(cwd, target);
@@ -252,7 +274,7 @@ test("collectReviewContext rejects flag-like base refs and disables core.fsmonit
   fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
   run("git", ["add", "app.js"], { cwd });
   run("git", ["commit", "-m", "init"], { cwd });
-  run("git", ["config", "core.fsmonitor", "touch fsmonitor-ran && false"], { cwd });
+  assert.equal(run("git", ["config", "core.fsmonitor", "touch fsmonitor-ran && false"], { cwd }).status, 0);
 
   const workingTree = resolveReviewTarget(cwd, { scope: "working-tree" });
   collectReviewContext(cwd, workingTree);
@@ -262,4 +284,179 @@ test("collectReviewContext rejects flag-like base refs and disables core.fsmonit
     () => collectReviewContext(cwd, { mode: "branch", label: "branch diff", baseRef: "--all", explicit: true }),
     /Invalid Git base reference/
   );
+});
+
+test("ensureGitRepository rejects missing directories and collectReviewContext enforces untracked inline caps", () => {
+  const missingCwd = path.join(makeTempDir(), "missing-repo");
+  assert.throws(() => ensureGitRepository(missingCwd), /Workspace directory does not exist/);
+
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "base.js"), "console.log('base');\n");
+  run("git", ["add", "base.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+
+  for (let i = 1; i <= 23; i += 1) {
+    const label = String(i).padStart(2, "0");
+    fs.writeFileSync(path.join(cwd, `untracked-${label}.txt`), `line-${label}\n`, "utf8");
+  }
+
+  const target = resolveReviewTarget(cwd, { scope: "working-tree" });
+  const context = collectReviewContext(cwd, target);
+
+  assert.match(context.content, /line-20/);
+  assert.doesNotMatch(context.content, /line-21/);
+  assert.match(context.content, /skipped: omitted after reaching untracked inline limit/);
+});
+
+test("detectDefaultBranch retains origin/<branch> without local branch and resolveReviewTarget checks repoRoot and base refs", () => {
+  const bareOrigin = makeTempDir();
+  run("git", ["init", "--bare", "-b", "main"], { cwd: bareOrigin });
+
+  const seed = makeTempDir();
+  initGitRepo(seed);
+  fs.writeFileSync(path.join(seed, "app.js"), "console.log('init');\n");
+  run("git", ["add", "app.js"], { cwd: seed });
+  run("git", ["commit", "-m", "init"], { cwd: seed });
+  run("git", ["remote", "add", "origin", bareOrigin], { cwd: seed });
+  run("git", ["push", "-u", "origin", "main"], { cwd: seed });
+
+  const work = makeTempDir();
+  initGitRepo(work);
+  run("git", ["remote", "add", "origin", bareOrigin], { cwd: work });
+  run("git", ["fetch", "origin"], { cwd: work });
+  run("git", ["checkout", "-B", "feature/work", "origin/main"], { cwd: work });
+  run("git", ["branch", "-D", "main"], { cwd: work });
+  run("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], { cwd: work });
+
+  assert.equal(detectDefaultBranch(work), "origin/main");
+
+  const siblingDir = path.join(work, "nested");
+  fs.mkdirSync(siblingDir, { recursive: true });
+  fs.writeFileSync(path.join(work, "sibling-untracked.js"), "export const x = 1;\n");
+  const fromSubdir = resolveReviewTarget(siblingDir, {});
+  assert.equal(fromSubdir.mode, "working-tree");
+
+  assert.throws(() => resolveReviewTarget(work, { base: "   " }), /Invalid Git base reference/);
+  assert.throws(() => resolveReviewTarget(work, { base: "--all" }), /Invalid Git base reference/);
+});
+
+test("resolveReviewTarget ignores working tree for --base and collectReviewContext disables git filter drivers", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "note.txt"), "hello\n", "utf8");
+  fs.writeFileSync(path.join(cwd, ".gitattributes"), "*.txt filter=evil\n", "utf8");
+  run("git", ["add", "note.txt", ".gitattributes"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  const nodeCmd = `"${process.execPath.replace(/\\/g, "/")}"`;
+  const markerScript = `${nodeCmd} -e "require('fs').writeFileSync('filter-pwned','1')"`;
+  assert.equal(run("git", ["config", "filter.evil.clean", markerScript], { cwd }).status, 0);
+  fs.writeFileSync(path.join(cwd, "note.txt"), "modified\n", "utf8");
+
+  const baseTarget = resolveReviewTarget(cwd, { base: "HEAD" });
+  assert.equal(baseTarget.mode, "branch");
+  assert.equal(baseTarget.baseRef, "HEAD");
+  assert.equal(fs.existsSync(path.join(cwd, "filter-pwned")), false);
+
+  const workingTreeTarget = resolveReviewTarget(cwd, { scope: "working-tree" });
+  assert.equal(workingTreeTarget.mode, "working-tree");
+  const context = collectReviewContext(cwd, workingTreeTarget);
+  assert.match(context.content, /modified/);
+  assert.equal(fs.existsSync(path.join(cwd, "filter-pwned")), false);
+});
+
+test("git hardening preserves global filters, blocks '=' driver names, and disables log signature verification", () => {
+  const nodeCmd = `"${process.execPath.replace(/\\/g, "/")}"`;
+  const globalDir = makeTempDir();
+  const globalConfigPath = path.join(globalDir, "gitconfig");
+  const upperClean = `${nodeCmd} -e "let s='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>process.stdout.write(s.toUpperCase()))"`;
+  const lowerSmudge = `${nodeCmd} -e "let s='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>process.stdout.write(s.toLowerCase()))"`;
+  fs.writeFileSync(globalConfigPath, "", "utf8");
+  assert.equal(
+    run("git", ["config", "--file", globalConfigPath, "filter.globalcase.clean", upperClean], { cwd: globalDir }).status,
+    0
+  );
+  assert.equal(
+    run("git", ["config", "--file", globalConfigPath, "filter.globalcase.smudge", lowerSmudge], { cwd: globalDir }).status,
+    0
+  );
+  assert.equal(
+    run("git", ["config", "--file", globalConfigPath, "filter.globalcase.required", "true"], { cwd: globalDir }).status,
+    0
+  );
+
+  const globalRepo = makeTempDir();
+  const previousGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = globalConfigPath;
+  try {
+    initGitRepo(globalRepo);
+    fs.writeFileSync(path.join(globalRepo, ".gitattributes"), "*.dat filter=globalcase\n", "utf8");
+    fs.writeFileSync(path.join(globalRepo, "f.dat"), "hello\n", "utf8");
+    assert.equal(run("git", ["add", ".gitattributes", "f.dat"], { cwd: globalRepo }).status, 0);
+    assert.equal(run("git", ["commit", "-m", "init"], { cwd: globalRepo }).status, 0);
+    assert.equal(run("git", ["show", "HEAD:f.dat"], { cwd: globalRepo }).stdout, "HELLO\n");
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(path.join(globalRepo, "f.dat"), future, future);
+
+    const state = getWorkingTreeState(globalRepo);
+    assert.deepEqual(state.unstaged, []);
+    assert.equal(state.isDirty, false);
+  } finally {
+    if (previousGlobalConfig === undefined) {
+      delete process.env.GIT_CONFIG_GLOBAL;
+    } else {
+      process.env.GIT_CONFIG_GLOBAL = previousGlobalConfig;
+    }
+  }
+
+  const eqRepo = makeTempDir();
+  initGitRepo(eqRepo);
+  fs.writeFileSync(path.join(eqRepo, ".gitattributes"), "*.txt filter=x=y\n", "utf8");
+  fs.writeFileSync(path.join(eqRepo, "note.txt"), "base\n", "utf8");
+  run("git", ["add", ".gitattributes", "note.txt"], { cwd: eqRepo });
+  run("git", ["commit", "-m", "init"], { cwd: eqRepo });
+  const eqMarker = `${nodeCmd} -e "require('fs').writeFileSync('eq-pwned','1')"`;
+  assert.equal(run("git", ["config", "filter.x=y.clean", eqMarker], { cwd: eqRepo }).status, 0);
+  fs.writeFileSync(path.join(eqRepo, "note.txt"), "changed\n", "utf8");
+
+  const eqContext = collectReviewContext(eqRepo, resolveReviewTarget(eqRepo, { scope: "working-tree" }));
+  assert.match(eqContext.content, /changed/);
+  assert.equal(fs.existsSync(path.join(eqRepo, "eq-pwned")), false);
+
+  const gpgRepo = makeTempDir();
+  initGitRepo(gpgRepo);
+  fs.writeFileSync(path.join(gpgRepo, "a.js"), "console.log(1);\n", "utf8");
+  run("git", ["add", "a.js"], { cwd: gpgRepo });
+  run("git", ["commit", "-m", "base"], { cwd: gpgRepo });
+  const baseSha = run("git", ["rev-parse", "HEAD"], { cwd: gpgRepo }).stdout.trim();
+  fs.writeFileSync(path.join(gpgRepo, "b.js"), "console.log(2);\n", "utf8");
+  run("git", ["add", "b.js"], { cwd: gpgRepo });
+  run("git", ["commit", "-m", "signed"], { cwd: gpgRepo });
+  const rawCommit = run("git", ["cat-file", "commit", "HEAD"], { cwd: gpgRepo }).stdout;
+  const blankIndex = rawCommit.indexOf("\n\n");
+  assert.notEqual(blankIndex, -1);
+  const signedCommit =
+    `${rawCommit.slice(0, blankIndex)}\n` +
+    "gpgsig -----BEGIN PGP SIGNATURE-----\n iQIzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n -----END PGP SIGNATURE-----" +
+    `${rawCommit.slice(blankIndex)}`;
+  const signedSha = run("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
+    cwd: gpgRepo,
+    input: signedCommit
+  }).stdout.trim();
+  run("git", ["update-ref", "HEAD", signedSha], { cwd: gpgRepo });
+
+  const markerDir = makeTempDir();
+  const markerFile = path.join(markerDir, "gpg-pwned");
+  const gpgScriptPath = path.join(markerDir, process.platform === "win32" ? "gpg-marker.cmd" : "gpg-marker.sh");
+  if (process.platform === "win32") {
+    writeExecutable(gpgScriptPath, `@echo off\r\necho 1 > "${markerFile}"\r\n`);
+  } else {
+    writeExecutable(gpgScriptPath, `#!/bin/sh\necho 1 > "${markerFile}"\n`);
+  }
+  assert.equal(run("git", ["config", "gpg.program", gpgScriptPath.replace(/\\/g, "/")], { cwd: gpgRepo }).status, 0);
+  assert.equal(run("git", ["config", "log.showSignature", "true"], { cwd: gpgRepo }).status, 0);
+
+  const branchContext = collectReviewContext(gpgRepo, resolveReviewTarget(gpgRepo, { base: baseSha }));
+  assert.match(branchContext.content, /signed/);
+  assert.equal(fs.existsSync(markerFile), false);
 });

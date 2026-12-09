@@ -6,12 +6,13 @@ import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir } from "./helpers.mjs";
 import {
   readJobFile,
   releaseLockFile,
+  renameFileWithWindowsRetry,
   resolveJobFile,
   resolveJobLogFile,
   resolveJobsDir,
@@ -218,7 +219,7 @@ test("state files and fallback directories use restrictive permissions on Unix",
 test("concurrent cross-process updateState preserves both job records and job files", async () => {
   const workspace = makeTempDir();
   const stateModuleUrl = pathToFileURL(
-    path.resolve(path.dirname(new URL(import.meta.url).pathname), "../plugins/codex/scripts/lib/state.mjs")
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../plugins/codex/scripts/lib/state.mjs")
   ).href;
 
   function runWorker(prefix) {
@@ -319,4 +320,108 @@ test("saveState never unlinks external logFile paths and tryAcquireLockOnce resp
   assert.equal(fs.existsSync(lockPath), true);
   releaseLockFile(lockPath, lock1.token);
   assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("tryAcquireLockOnce prioritizes owner PID liveness over staleMs and renameFileWithWindowsRetry retries transient locks", async (t) => {
+  const workspace = makeTempDir();
+  const lockPath = path.join(resolveStateDir(workspace), ".liveness.lock");
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+  const deadChild = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+  const deadPid = deadChild.pid;
+  await new Promise((resolve) => deadChild.once("exit", resolve));
+  fs.writeFileSync(lockPath, `${deadPid}:${Date.now()}:dead-token`, "utf8");
+  const deadReclaim = tryAcquireLockOnce(lockPath, 60_000);
+  assert.equal(deadReclaim.acquired, false);
+  assert.equal(deadReclaim.retryImmediately, true);
+  const deadAcquire = tryAcquireLockOnce(lockPath, 60_000);
+  assert.equal(deadAcquire.acquired, true);
+  releaseLockFile(lockPath, deadAcquire.token);
+
+  const liveChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => {
+    try {
+      liveChild.kill("SIGTERM");
+    } catch {}
+  });
+  fs.writeFileSync(lockPath, `${liveChild.pid}:${Date.now()}:live-token`, "utf8");
+  const pastTime = new Date(Date.now() - 2000);
+  fs.utimesSync(lockPath, pastTime, pastTime);
+  const liveAttempt = tryAcquireLockOnce(lockPath, 50);
+  assert.equal(liveAttempt.acquired, false);
+  assert.equal(liveAttempt.retryImmediately, false);
+  fs.unlinkSync(lockPath);
+
+  let transientAttempts = 0;
+  renameFileWithWindowsRetry("tmp.json", "state.json", "win32", () => {
+    transientAttempts += 1;
+    if (transientAttempts < 3) {
+      const error = new Error("busy");
+      error.code = transientAttempts === 1 ? "EPERM" : "EBUSY";
+      throw error;
+    }
+  });
+  assert.equal(transientAttempts, 3);
+
+  assert.throws(
+    () =>
+      renameFileWithWindowsRetry("tmp.json", "state.json", "linux", () => {
+        const error = new Error("denied");
+        error.code = "EPERM";
+        throw error;
+      }),
+    /denied/
+  );
+});
+
+test("tryAcquireLockOnce honors live .reclaim side-lock without spin and cleans dead .reclaim side-lock", async () => {
+  const workspace = makeTempDir();
+  const lockPath = path.join(resolveStateDir(workspace), ".reclaim-test.lock");
+  const reclaimPath = `${lockPath}.reclaim`;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+  const deadChild = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+  const deadPid = deadChild.pid;
+  await new Promise((resolve) => deadChild.once("exit", resolve));
+  fs.writeFileSync(lockPath, `${deadPid}:${Date.now()}:stale-token`, "utf8");
+  fs.writeFileSync(reclaimPath, `${process.pid}:${Date.now()}\n`, "utf8");
+
+  const liveSideLockAttempt = tryAcquireLockOnce(lockPath, 60_000);
+  assert.equal(liveSideLockAttempt.acquired, false);
+  assert.equal(liveSideLockAttempt.retryImmediately, false);
+  assert.equal(fs.existsSync(lockPath), true);
+  assert.equal(fs.existsSync(reclaimPath), true);
+
+  fs.writeFileSync(reclaimPath, `${deadPid}:${Date.now()}\n`, "utf8");
+  const deadSideLockAttempt = tryAcquireLockOnce(lockPath, 60_000);
+  assert.equal(deadSideLockAttempt.acquired, false);
+  assert.equal(deadSideLockAttempt.retryImmediately, false);
+  assert.equal(fs.existsSync(reclaimPath), false);
+
+  const reclaimAttempt = tryAcquireLockOnce(lockPath, 60_000);
+  assert.equal(reclaimAttempt.acquired, false);
+  assert.equal(reclaimAttempt.retryImmediately, true);
+
+  const acquireAttempt = tryAcquireLockOnce(lockPath, 60_000);
+  assert.equal(acquireAttempt.acquired, true);
+  releaseLockFile(lockPath, acquireAttempt.token);
+});
+
+test("resolveStateDir normalizes symlink basenames via canonical workspace path", (t) => {
+  const container = makeTempDir();
+  const realWorkspace = path.join(container, "real-project-dir");
+  const symlinkWorkspace = path.join(container, "alias-link-name");
+  fs.mkdirSync(realWorkspace, { recursive: true });
+
+  try {
+    fs.symlinkSync(realWorkspace, symlinkWorkspace, "dir");
+  } catch (error) {
+    if (error?.code === "EPERM" || error?.code === "EACCES") {
+      t.skip(`symlink creation blocked (${error.code})`);
+      return;
+    }
+    throw error;
+  }
+
+  assert.equal(resolveStateDir(symlinkWorkspace), resolveStateDir(realWorkspace));
 });
