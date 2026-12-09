@@ -2,7 +2,7 @@
 
 ## 1.0.6 - Antigravity Adaptation
 
-- Adapted `openai/codex-plugin-cc` (Apache-2.0) into a native Google Antigravity plugin (`codex-plugin-ag`).
+- Adapted `openai/codex-plugin-cc` (Apache-2.0) into a native Google Antigravity plugin (`codex-plugin-antigravity`).
 - Added a zero-dependency local stdio MCP server (`scripts/mcp-server.mjs`) and `mcp_config.json` exposing `codex_setup`, `codex_review`, `codex_adversarial_review`, `codex_task` (with explicit `threadId` support), `codex_resume_candidate`, `codex_status`, `codex_result`, and `codex_cancel`.
 - Extracted shared runtime operations into `scripts/lib/companion-service.mjs` and added genuine detached `review-worker` support for background reviews.
 - Added idle auto-shutdown to `scripts/app-server-broker.mjs` and graceful broker teardown on MCP server shutdown.

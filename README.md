@@ -1,4 +1,4 @@
-# Codex plugin for Google Antigravity (`codex-plugin-ag`)
+# Codex plugin for Google Antigravity (`codex-plugin-antigravity`)
 
 > Unofficial community adaptation of [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) for Google Antigravity (Apache-2.0).
 
@@ -29,7 +29,7 @@ Use OpenAI's local Codex CLI from inside Google Antigravity to run code reviews,
 Install directly from GitHub in one command:
 
 ```bash
-agy plugin install https://github.com/egoisticdesire/codex-plugin-ag/tree/main/plugins/codex
+agy plugin install https://github.com/egoisticdesire/codex-plugin-antigravity/tree/main/plugins/codex
 ```
 
 Then run `/codex-setup` in Antigravity (or check readiness via `codex_setup`) to verify your local Codex CLI and auth status. No plugin reload command is required — Antigravity loads installed plugins automatically on the next turn.
@@ -39,7 +39,7 @@ Then run `/codex-setup` in Antigravity (or check readiness via `codex_setup`) to
 Re-running the install command replaces an existing installation in place while preserving your enable/disable preference:
 
 ```bash
-agy plugin install https://github.com/egoisticdesire/codex-plugin-ag/tree/main/plugins/codex
+agy plugin install https://github.com/egoisticdesire/codex-plugin-antigravity/tree/main/plugins/codex
 ```
 
 To remove the plugin completely, use the Antigravity CLI or **Customizations > Plugins** in the UI:

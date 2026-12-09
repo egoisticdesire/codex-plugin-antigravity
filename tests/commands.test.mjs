@@ -26,8 +26,8 @@ test("Antigravity plugin manifest, mcp_config, and hooks are present without Cla
   assert.equal(manifest.name, "codex");
   assert.equal(manifest.displayName, "Codex");
   assert.equal(manifest.logo, "assets/logo.svg");
-  assert.equal(manifest.homepage, "https://github.com/egoisticdesire/codex-plugin-ag");
-  assert.equal(manifest.repository, "https://github.com/egoisticdesire/codex-plugin-ag");
+  assert.equal(manifest.homepage, "https://github.com/egoisticdesire/codex-plugin-antigravity");
+  assert.equal(manifest.repository, "https://github.com/egoisticdesire/codex-plugin-antigravity");
   assert.equal(fs.existsSync(path.join(PLUGIN_ROOT, "assets", "logo.svg")), true);
   assert.equal(typeof manifest.version, "string");
   assert.equal(Array.isArray(manifest.suggestedPrompts), true);
@@ -116,7 +116,7 @@ test("codex-rescue subagent and skill route through codex_companion codex_task",
   ]) {
     assert.match(read(path.join("skills", skillName, "SKILL.md")), /sessionId/);
   }
-  assert.match(readme, /codex-plugin-ag/);
+  assert.match(readme, /codex-plugin-antigravity/);
   assert.match(readme, /\/codex-rescue/);
   assert.match(readme, /\/codex-review/);
   assert.match(readme, /\/codex-adversarial-review/);
