@@ -5,7 +5,7 @@ description: Delegate investigation, root-cause debugging, consultation, or an e
 
 # Codex Rescue
 
-Delegate a debugging, investigation, consultation, or implementation task to the `codex-rescue` subagent (`[--background|--wait] [--resume|--fresh] [--thread-id <id>] [--write|--read-only] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [task ...]`).
+Delegate a debugging, investigation, consultation, or implementation task to the `codex-rescue` subagent (`[--background|--wait] [--resume|--fresh] [--thread-id <id>] [--write|--read-only] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra|persistent>] [task ...]`).
 
 ## Pre-Flight & Thread Selection
 

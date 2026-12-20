@@ -11,6 +11,7 @@ import {
   getResult,
   getResumeCandidate,
   getStatus,
+  REASONING_EFFORT_LEVELS,
   resolveCommandCwd,
   runReview,
   runReviewWorker,
@@ -28,7 +29,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--wait|--background] [--write] [--prompt-file <path>] [--thread-id <id>|--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      `  node scripts/codex-companion.mjs task [--wait|--background] [--write] [--prompt-file <path>] [--thread-id <id>|--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <${REASONING_EFFORT_LEVELS.join("|")}>] [prompt]`,
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--wait] [--timeout-ms <ms>] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]"

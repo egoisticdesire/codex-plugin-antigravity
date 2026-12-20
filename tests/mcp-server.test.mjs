@@ -153,6 +153,18 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
       "codex_cancel"
     ]
   );
+  const codexTaskTool = listed.result.tools.find((tool) => tool.name === "codex_task");
+  assert.deepEqual(codexTaskTool.inputSchema.properties.effort.enum, [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent"
+  ]);
 
   // Verify codex_setup.
   const setupRes = await harness.request("tools/call", {
@@ -239,6 +251,23 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
   });
   assert.equal(badArgs.result.isError, true);
   assert.match(badArgs.result.content[0].text, /Unknown argument/);
+
+  const badEffort = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "invalid effort", effort: "turbo" }
+  });
+  assert.equal(badEffort.result.isError, true);
+  assert.match(
+    badEffort.result.content[0].text,
+    /must be one of: none, minimal, low, medium, high, xhigh, max, ultra, persistent\./
+  );
+
+  const ultraTask = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "deep check", effort: "ultra", fresh: true, sessionId: "mcp-sess-effort" }
+  });
+  assert.equal(ultraTask.result.isError, false);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastTurnStart.effort, "ultra");
 
   const stillAlive = await harness.request("ping");
   assert.deepEqual(stillAlive.result, {});

@@ -24,7 +24,15 @@ import {
   withBrokerLock
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { interruptAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
-import { cancelJob, getResult, isTrackedProcessStillSame, reconcileStaleJobs } from "../plugins/codex/scripts/lib/companion-service.mjs";
+import {
+  cancelJob,
+  getResult,
+  isTrackedProcessStillSame,
+  normalizeReasoningEffort,
+  REASONING_EFFORT_LEVELS,
+  reconcileStaleJobs,
+  VALID_REASONING_EFFORTS
+} from "../plugins/codex/scripts/lib/companion-service.mjs";
 import { readStoredJob, resolveCancelableJob, resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
 import { listJobs, resolveStateDir, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
@@ -640,6 +648,58 @@ test("task forwards model selection and reasoning effort to app-server turn/star
   const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
   assert.equal(fakeState.lastTurnStart.model, "gpt-5.3-codex-spark");
   assert.equal(fakeState.lastTurnStart.effort, "low");
+});
+
+test("reasoning effort levels accept max, ultra, and persistent and forward max to app-server", () => {
+  assert.deepEqual(REASONING_EFFORT_LEVELS, [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent"
+  ]);
+  assert.equal(VALID_REASONING_EFFORTS instanceof Set, true);
+  assert.deepEqual([...VALID_REASONING_EFFORTS], REASONING_EFFORT_LEVELS);
+  assert.equal(normalizeReasoningEffort(null), null);
+  assert.equal(normalizeReasoningEffort(undefined), null);
+  assert.equal(normalizeReasoningEffort(""), null);
+  assert.equal(normalizeReasoningEffort("   "), null);
+  assert.equal(normalizeReasoningEffort(" MAX "), "max");
+  assert.equal(normalizeReasoningEffort("ultra"), "ultra");
+  assert.equal(normalizeReasoningEffort("persistent"), "persistent");
+  assert.throws(
+    () => normalizeReasoningEffort("turbo"),
+    /Unsupported reasoning effort "turbo"\. Use one of: none, minimal, low, medium, high, xhigh, max, ultra, persistent\./
+  );
+
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const defaultResult = run("node", [SCRIPT, "task", "investigate default effort"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(defaultResult.status, 0, defaultResult.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).lastTurnStart.effort, null);
+
+  const result = run("node", [SCRIPT, "task", "--fresh", "--effort", "max", "investigate deep regression"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(fakeState.lastTurnStart.effort, "max");
 });
 
 test("task logs reasoning summaries and assistant messages to the job log", () => {
