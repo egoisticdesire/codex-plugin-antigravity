@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0
+
+- Added `max`, `ultra`, and `persistent` as opt-in Codex reasoning effort levels. Availability varies by model.
+- Unified the reasoning effort list used by runtime validation, the `codex_task` MCP schema, CLI help, and the `codex-rescue` agent and skill instructions.
+
 ## 1.1.0 - Antigravity Release
 
 - Adapted `openai/codex-plugin-cc` (Apache-2.0) into a native Google Antigravity plugin (`codex-plugin-antigravity`).
