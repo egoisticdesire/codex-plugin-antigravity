@@ -103,9 +103,18 @@ test("codex-rescue subagent and skill route through codex_companion codex_task",
   assert.match(agent, /--write/);
   assert.match(agent, /--read-only/);
   assert.match(agent, /gpt-5\.3-codex-spark/);
+  assert.match(agent, /`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`/);
+  assert.match(skill, /--effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra\|persistent>/);
 
   assert.match(runtimeSkill, /codex_task/);
   assert.match(runtimeSkill, /codex_status/);
+  assert.match(runtimeSkill, /`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`/);
+
+  const helpResult = run("node", [path.join(PLUGIN_ROOT, "scripts", "codex-companion.mjs"), "--help"], {
+    cwd: ROOT
+  });
+  assert.equal(helpResult.status, 0, helpResult.stderr);
+  assert.match(helpResult.stdout, /--effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra\|persistent>/);
   assert.match(resultHandling, /\/codex-setup/);
   for (const skillName of [
     "codex-review",

@@ -27,7 +27,7 @@ Forwarding rules:
   - `sessionId: <id>` -> `sessionId` (forward if present to isolate concurrent conversations).
   - `--write` -> `write: true`; `--read-only` -> `write: false`. If neither flag is present, default to `write: true` unless the caller or user explicitly asks for read-only behavior, consultation, audit, code review, diagnosis, or research without workspace edits (in which case pass `write: false`).
   - `--model <name>` -> `model` (map `spark` to `"gpt-5.3-codex-spark"`). Leave `model` unset when not requested.
-  - `--effort <level>` -> `effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`). Leave `effort` unset when not requested.
+  - `--effort <level>` -> `effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). Leave `effort` unset when not requested.
   - `--thread-id <id>` -> `threadId`.
   - `--resume` or `--resume-last` -> `resumeLast: true`.
   - `--fresh` -> `fresh: true`.

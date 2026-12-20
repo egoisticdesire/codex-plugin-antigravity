@@ -29,7 +29,7 @@ Argument selection & blocking protocol:
 - Always pass `cwd` (from `cwd: <path>`) as the absolute path to the workspace or repository root and strip `cwd: <path>` from `prompt`.
 - Forward `sessionId` when `sessionId: <id>` is provided and strip it from `prompt`.
 - Map `--write` to `write: true` and `--read-only` to `write: false`, and strip both flags from `prompt`.
-- Map `--model` (normalizing `spark` to `gpt-5.3-codex-spark`) and `--effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) to their structured MCP arguments; strip them from `prompt`.
+- Map `--model` (normalizing `spark` to `gpt-5.3-codex-spark`) and `--effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`) to their structured MCP arguments; strip them from `prompt`.
 - Map `--thread-id <id>` to `threadId`, `--resume` / `--resume-last` to `resumeLast: true`, and `--fresh` to `fresh: true`; strip all routing flags from `prompt`.
 - Strip `--background` and `--wait` from `prompt`.
 - If `--background` is requested, launch `codex_task` with `background: true` and return the launch output verbatim.

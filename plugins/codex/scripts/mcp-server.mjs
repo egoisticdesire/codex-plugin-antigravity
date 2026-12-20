@@ -17,6 +17,7 @@ import {
   getResult,
   getResumeCandidate,
   getStatus,
+  REASONING_EFFORT_LEVELS,
   reconcileStaleJobs,
   resolveCommandCwd,
   runReview,
@@ -41,7 +42,7 @@ const JSONRPC_METHOD_NOT_FOUND = -32601;
 const JSONRPC_INVALID_PARAMS = -32602;
 const JSONRPC_INTERNAL_ERROR = -32603;
 
-const REASONING_EFFORT_ENUM = ["none", "minimal", "low", "medium", "high", "xhigh"];
+const REASONING_EFFORT_ENUM = [...REASONING_EFFORT_LEVELS];
 const REVIEW_SCOPE_ENUM = ["auto", "working-tree", "branch"];
 
 const TOOL_DEFINITIONS = [
