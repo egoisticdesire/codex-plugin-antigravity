@@ -101,11 +101,36 @@ function escapeMarkdownCell(value) {
     .trim();
 }
 
-function formatCodexResumeCommand(job) {
-  if (!job?.threadId || job.resumable === false || job.jobClass === "review") {
-    return null;
+function isEphemeralJob(job, storedJob = null) {
+  return (job?.threadMode ?? storedJob?.threadMode ?? storedJob?.result?.threadMode) === "ephemeral";
+}
+
+function getArchiveState(job, storedJob = null) {
+  const value = job?.threadArchived ?? storedJob?.threadArchived ?? storedJob?.result?.threadArchived;
+  if (value === "unknown") {
+    return "unknown";
   }
-  return `codex resume ${job.threadId}`;
+  return Boolean(value);
+}
+
+function appendThreadMetadataLines(lines, { threadId, isResumable, isEphemeral, isArchived, indent = "" }) {
+  if (!threadId || isEphemeral) {
+    return;
+  }
+  lines.push(`${indent}Codex session ID: ${threadId}`);
+  if (!isResumable) {
+    return;
+  }
+  if (isArchived === true) {
+    lines.push(`${indent}Resume with the plugin: /codex-rescue --thread-id ${threadId}`);
+    lines.push(`${indent}Unarchive in Codex before running: codex resume ${threadId}`);
+  } else if (isArchived === "unknown") {
+    lines.push(`${indent}Archive status: unknown (archive request did not confirm completion)`);
+    lines.push(`${indent}Resume with the plugin: /codex-rescue --thread-id ${threadId}`);
+    lines.push(`${indent}If archived in Codex, unarchive it before running: codex resume ${threadId}`);
+  } else {
+    lines.push(`${indent}Resume in Codex: codex resume ${threadId}`);
+  }
 }
 
 /** Renders a section listing jobs with follow-up command hints. */
@@ -115,11 +140,12 @@ function appendActiveJobsTable(lines, jobs) {
   lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const job of jobs) {
     const actions = [`/codex-status ${job.id}`];
-    if (job.status === "queued" || job.status === "running") {
+    if ((job.status === "queued" || job.status === "running") && !job.turnCompletedAt) {
       actions.push(`/codex-cancel ${job.id}`);
     }
+    const visibleThreadId = isEphemeralJob(job) ? "" : (job.threadId ?? "");
     lines.push(
-      `| ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(job.status)} | ${escapeMarkdownCell(job.phase ?? "")} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(job.threadId ?? "")} | ${escapeMarkdownCell(job.summary ?? "")} | ${actions.map((action) => `\`${action}\``).join("<br>")} |`
+      `| ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(job.status)} | ${escapeMarkdownCell(job.phase ?? "")} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(visibleThreadId)} | ${escapeMarkdownCell(job.summary ?? "")} | ${actions.map((action) => `\`${action}\``).join("<br>")} |`
     );
   }
 }
@@ -139,17 +165,21 @@ function pushJobDetails(lines, job, options = {}) {
   if (options.showDuration && job.duration) {
     lines.push(`  Duration: ${job.duration}`);
   }
-  if (job.threadId) {
-    lines.push(`  Codex session ID: ${job.threadId}`);
-  }
-  const resumeCommand = formatCodexResumeCommand(job);
-  if (resumeCommand) {
-    lines.push(`  Resume in Codex: ${resumeCommand}`);
-  }
+  const isArchived =
+    job.threadId && options.threadArchivedByThreadId?.has(job.threadId)
+      ? options.threadArchivedByThreadId.get(job.threadId)
+      : getArchiveState(job);
+  appendThreadMetadataLines(lines, {
+    threadId: job.threadId ?? null,
+    isResumable: job.resumable !== false && job.jobClass !== "review",
+    isEphemeral: isEphemeralJob(job),
+    isArchived,
+    indent: "  "
+  });
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
   }
-  if ((job.status === "queued" || job.status === "running") && options.showCancelHint) {
+  if ((job.status === "queued" || job.status === "running") && !job.turnCompletedAt && options.showCancelHint) {
     lines.push(`  Cancel: /codex-cancel ${job.id}`);
   }
   if (job.status !== "queued" && job.status !== "running" && options.showResultHint) {
@@ -191,6 +221,7 @@ export function renderSetupReport(report) {
     `- auth: ${report.auth.detail}`,
     `- session runtime: ${report.sessionRuntime.label}`,
     `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`,
+    `- default thread mode: ${report.defaultThreadMode ?? "mark-read"}`,
     ""
   ];
 
@@ -352,6 +383,27 @@ export function renderTaskResult(parsedResult, meta) {
 }
 
 export function renderStatusReport(report) {
+  const allJobs = [
+    ...(report.running ?? []),
+    ...(report.latestFinished ? [report.latestFinished] : []),
+    ...(report.recent ?? [])
+  ];
+  const threadArchivedByThreadId = new Map();
+  const sortedJobs = [...allJobs].sort((left, right) =>
+    String(right.threadArchiveObservedAt ?? right.completedAt ?? right.updatedAt ?? right.createdAt ?? "").localeCompare(
+      String(left.threadArchiveObservedAt ?? left.completedAt ?? left.updatedAt ?? left.createdAt ?? "")
+    )
+  );
+  for (const job of sortedJobs) {
+    if (!job?.threadId || threadArchivedByThreadId.has(job.threadId)) {
+      continue;
+    }
+    const explicitState = job.threadArchived ?? job.result?.threadArchived;
+    if (explicitState === true || explicitState === false || explicitState === "unknown") {
+      threadArchivedByThreadId.set(job.threadId, explicitState);
+    }
+  }
+
   const lines = [
     "# Codex Status",
     "",
@@ -367,7 +419,8 @@ export function renderStatusReport(report) {
     for (const job of report.running) {
       pushJobDetails(lines, job, {
         showElapsed: true,
-        showLog: true
+        showLog: true,
+        threadArchivedByThreadId
       });
     }
     lines.push("");
@@ -377,7 +430,8 @@ export function renderStatusReport(report) {
     lines.push("Latest finished:");
     pushJobDetails(lines, report.latestFinished, {
       showDuration: true,
-      showLog: report.latestFinished.status === "failed"
+      showLog: report.latestFinished.status === "failed",
+      threadArchivedByThreadId
     });
     lines.push("");
   }
@@ -387,7 +441,8 @@ export function renderStatusReport(report) {
     for (const job of report.recent) {
       pushJobDetails(lines, job, {
         showDuration: true,
-        showLog: job.status === "failed"
+        showLog: job.status === "failed",
+        threadArchivedByThreadId
       });
     }
     lines.push("");
@@ -431,15 +486,17 @@ function appendStoredJobMetadata(output, job, storedJob) {
   const normalized = output.endsWith("\n") ? output : `${output}\n`;
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const isResumable = isStoredJobResumable(job, storedJob);
+  const isEphemeral = isEphemeralJob(job, storedJob);
+  const isArchived = getArchiveState(job, storedJob);
   const touchedFiles = Array.isArray(storedJob?.result?.touchedFiles) ? storedJob.result.touchedFiles : [];
   const footer = [];
 
-  if (threadId) {
-    footer.push(`Codex session ID: ${threadId}`);
-    if (isResumable) {
-      footer.push(`Resume in Codex: codex resume ${threadId}`);
-    }
-  }
+  appendThreadMetadataLines(footer, {
+    threadId,
+    isResumable,
+    isEphemeral,
+    isArchived
+  });
   if (touchedFiles.length > 0) {
     footer.push(`Touched files: ${touchedFiles.join(", ")}`);
   }
@@ -454,7 +511,8 @@ function appendStoredJobMetadata(output, job, storedJob) {
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const isResumable = isStoredJobResumable(job, storedJob);
-  const resumeCommand = threadId ? `codex resume ${threadId}` : null;
+  const isEphemeral = isEphemeralJob(job, storedJob);
+  const isArchived = getArchiveState(job, storedJob);
   const isCancelled = job.status === "cancelled" || storedJob?.status === "cancelled";
   const isFailed = job.status === "failed" || storedJob?.status === "failed";
   const isReviewJob = job.jobClass === "review" || storedJob?.jobClass === "review";
@@ -530,12 +588,12 @@ export function renderStoredJobResult(job, storedJob) {
     `Status: ${job.status}`
   ];
 
-  if (threadId) {
-    lines.push(`Codex session ID: ${threadId}`);
-    if (isResumable) {
-      lines.push(`Resume in Codex: ${resumeCommand}`);
-    }
-  }
+  appendThreadMetadataLines(lines, {
+    threadId,
+    isResumable,
+    isEphemeral,
+    isArchived
+  });
 
   const touchedFiles = Array.isArray(storedJob?.result?.touchedFiles) ? storedJob.result.touchedFiles : [];
   if (touchedFiles.length > 0) {

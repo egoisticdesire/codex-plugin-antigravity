@@ -12,6 +12,7 @@ import { canConnectLocalSockets, initGitRepo, makeTempDir, run, withEnvPath } fr
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import {
+  BROKER_PROTOCOL_VERSION,
   clearBrokerSession,
   createBrokerSessionDir,
   ensureBrokerSession,
@@ -23,16 +24,8 @@ import {
   waitForBrokerEndpoint,
   withBrokerLock
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { interruptAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
-import {
-  cancelJob,
-  getResult,
-  isTrackedProcessStillSame,
-  normalizeReasoningEffort,
-  REASONING_EFFORT_LEVELS,
-  reconcileStaleJobs,
-  VALID_REASONING_EFFORTS
-} from "../plugins/codex/scripts/lib/companion-service.mjs";
+import { findLatestTaskThread, interruptAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { cancelJob, getResult, isTrackedProcessStillSame, normalizeReasoningEffort, REASONING_EFFORT_LEVELS, reconcileStaleJobs, runTask, VALID_REASONING_EFFORTS } from "../plugins/codex/scripts/lib/companion-service.mjs";
 import { readStoredJob, resolveCancelableJob, resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
 import { listJobs, resolveStateDir, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
@@ -41,6 +34,11 @@ import { runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
 const SCRIPT = path.join(PLUGIN_ROOT, "scripts", "codex-companion.mjs");
+
+// Isolate global plugin state (including threadMode config) from the user's host environment.
+delete process.env.PLUGIN_DATA;
+delete process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+process.env.CODEX_PLUGIN_DATA = makeTempDir();
 const STOP_HOOK = path.join(PLUGIN_ROOT, "scripts", "stop-review-gate-hook.mjs");
 const SESSION_HOOK = path.join(PLUGIN_ROOT, "scripts", "session-lifecycle-hook.mjs");
 
@@ -2469,6 +2467,7 @@ test("setup and status honor --cwd when reading shared session runtime", async (
   });
 
   saveBrokerSession(targetWorkspace, {
+    protocolVersion: BROKER_PROTOCOL_VERSION,
     endpoint,
     sessionDir: sockDir
   });
@@ -3281,4 +3280,558 @@ test("app-server-broker keeps stream active across async subagent turn/completed
   } finally {
     await client.close();
   }
+});
+
+test("threadMode defaults to mark-read, retries readState conflicts, and tolerates unsupported readState RPC", () => {
+  function isolatedEnv(binDir, pluginDataDir) {
+    const env = buildEnv(binDir);
+    delete env.PLUGIN_DATA;
+    env.CODEX_PLUGIN_DATA = pluginDataDir;
+    return env;
+  }
+
+  for (const behavior of ["review-ok", "readstate-conflict-once", "readstate-unsupported"]) {
+    const repo = makeTempDir();
+    const binDir = makeTempDir();
+    const pluginDataDir = makeTempDir();
+    const statePath = path.join(binDir, "fake-codex-state.json");
+    installFakeCodex(binDir, behavior);
+    initGitRepo(repo);
+
+    const result = run("node", [SCRIPT, "task", "check default mark-read"], {
+      cwd: repo,
+      env: isolatedEnv(binDir, pluginDataDir)
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(fakeState.capabilities?.experimentalApi, true);
+    const thread = fakeState.threads.find((entry) => entry.id === fakeState.lastTurnStart.threadId);
+    assert.ok(thread);
+    if (behavior === "readstate-unsupported") {
+      assert.equal(fakeState.readStateUpdates.length, 0);
+    } else {
+      assert.equal(thread.readState.firstUnread, null);
+      assert.equal(fakeState.readStateUpdates.length, 1);
+      assert.equal(fakeState.readStateUpdates[0].operation, "read");
+    }
+  }
+});
+
+test("threadMode supports global setup across workspaces, unread, archive with auto-unarchive/restore, and archive failure fallback", async () => {
+  function isolatedEnv(binDir, pluginDataDir) {
+    const env = buildEnv(binDir);
+    delete env.PLUGIN_DATA;
+    env.CODEX_PLUGIN_DATA = pluginDataDir;
+    return env;
+  }
+
+  const repoA = makeTempDir();
+  const repoB = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "review-ok");
+  initGitRepo(repoA);
+  initGitRepo(repoB);
+  const env = isolatedEnv(binDir, pluginDataDir);
+
+  // Set global default to unread in repoA and verify repoB inherits it.
+  const setUnread = run("node", [SCRIPT, "setup", "--thread-mode", "unread"], { cwd: repoA, env });
+  assert.equal(setUnread.status, 0, setUnread.stderr);
+  assert.match(setUnread.stdout, /- default thread mode: unread/);
+
+  const unreadTask = run("node", [SCRIPT, "task", "leave unread in repoB"], { cwd: repoB, env });
+  assert.equal(unreadTask.status, 0, unreadTask.stderr);
+  let fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const unreadThread = fakeState.threads.find((entry) => entry.id === fakeState.lastTurnStart.threadId);
+  assert.notEqual(unreadThread.readState.firstUnread, null);
+  assert.equal(fakeState.readStateUpdates.length, 0);
+
+  // Switch global default to archive and run a task in repoA.
+  const setArchive = run("node", [SCRIPT, "setup", "--thread-mode", "archive"], { cwd: repoA, env });
+  assert.equal(setArchive.status, 0, setArchive.stderr);
+  const archivedTask = run("node", [SCRIPT, "task", "archive me"], { cwd: repoA, env });
+  assert.equal(archivedTask.status, 0, archivedTask.stderr);
+  fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const archivedThreadId = fakeState.lastTurnStart.threadId;
+  assert.equal(fakeState.threads.find((entry) => entry.id === archivedThreadId).archived, true);
+
+  const archivedResult = run("node", [SCRIPT, "result"], { cwd: repoA, env });
+  assert.equal(archivedResult.status, 0, archivedResult.stderr);
+  assert.match(archivedResult.stdout, new RegExp(`Resume with the plugin: /codex-rescue --thread-id ${archivedThreadId}`));
+  assert.match(archivedResult.stdout, new RegExp(`Unarchive in Codex before running: codex resume ${archivedThreadId}`));
+
+  // Resume archived thread under global archive -> auto-unarchives, runs, and re-archives.
+  const resumedArchive = run("node", [SCRIPT, "task", "--resume", "continue archived"], { cwd: repoA, env });
+  assert.equal(resumedArchive.status, 0, resumedArchive.stderr);
+  fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(fakeState.unarchivedThreads.includes(archivedThreadId), true);
+  assert.equal(fakeState.threads.find((entry) => entry.id === archivedThreadId).archived, true);
+
+  // Resume archived thread with per-run mark-read override -> unarchives, runs, stays unarchived,
+  // and preserves earlier unread turns from prior archive runs rather than marking them read.
+  const resumedMarkRead = run("node", [SCRIPT, "task", "--thread-id", archivedThreadId, "--thread-mode", "mark-read", "bring back"], {
+    cwd: repoA,
+    env
+  });
+  assert.equal(resumedMarkRead.status, 0, resumedMarkRead.stderr);
+  fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const unarchivedThread = fakeState.threads.find((entry) => entry.id === archivedThreadId);
+  assert.equal(unarchivedThread.archived, false);
+  assert.deepEqual(unarchivedThread.readState.firstUnread, { type: "turn", turnId: "turn_2" });
+
+  // Archive failure preserves task completion and falls back to standard resume command.
+  const failRepo = makeTempDir();
+  const failBinDir = makeTempDir();
+  installFakeCodex(failBinDir, "archive-fails");
+  initGitRepo(failRepo);
+  const failEnv = isolatedEnv(failBinDir, makeTempDir());
+  const archiveFailTask = run("node", [SCRIPT, "task", "--thread-mode", "archive", "archive fails gracefully"], {
+    cwd: failRepo,
+    env: failEnv
+  });
+  assert.equal(archiveFailTask.status, 0, archiveFailTask.stderr);
+  const archiveFailResult = run("node", [SCRIPT, "result"], { cwd: failRepo, env: failEnv });
+  assert.equal(archiveFailResult.status, 0, archiveFailResult.stderr);
+  assert.match(archiveFailResult.stdout, /Resume in Codex: codex resume thr_/);
+  assert.doesNotMatch(archiveFailResult.stdout, /Unarchive in Codex before running:/);
+
+  // Failed resume after auto-unarchive restores archive state best-effort and records threadArchived.
+  const activeRepo = makeTempDir();
+  const activeBinDir = makeTempDir();
+  const activePluginData = makeTempDir();
+  const activeStatePath = path.join(activeBinDir, "fake-codex-state.json");
+  installFakeCodex(activeBinDir, "review-ok");
+  initGitRepo(activeRepo);
+  const activeEnv = isolatedEnv(activeBinDir, activePluginData);
+  const seedArchive = run("node", [SCRIPT, "task", "--thread-mode", "archive", "seed archived"], {
+    cwd: activeRepo,
+    env: activeEnv
+  });
+  assert.equal(seedArchive.status, 0, seedArchive.stderr);
+  const seededState = JSON.parse(fs.readFileSync(activeStatePath, "utf8"));
+  const seededThreadId = seededState.lastTurnStart.threadId;
+  const prevSeedPluginData = process.env.PLUGIN_DATA;
+  const prevSeedCodexData = process.env.CODEX_PLUGIN_DATA;
+  delete process.env.PLUGIN_DATA;
+  process.env.CODEX_PLUGIN_DATA = activePluginData;
+  let seededBroker = null;
+  try {
+    seededBroker = loadBrokerSession(activeRepo);
+  } finally {
+    if (prevSeedPluginData !== undefined) process.env.PLUGIN_DATA = prevSeedPluginData;
+    if (prevSeedCodexData === undefined) delete process.env.CODEX_PLUGIN_DATA;
+    else process.env.CODEX_PLUGIN_DATA = prevSeedCodexData;
+  }
+  if (seededBroker?.endpoint) {
+    await sendBrokerShutdown(seededBroker.endpoint).catch(() => {});
+    teardownBrokerSession(seededBroker);
+  }
+  installFakeCodex(activeBinDir, "resume-active-thread");
+  const activeResumeFail = run("node", [SCRIPT, "task", "--thread-id", seededThreadId, "try resume active"], {
+    cwd: activeRepo,
+    env: activeEnv
+  });
+  assert.notEqual(activeResumeFail.status, 0);
+  const afterFailState = JSON.parse(fs.readFileSync(activeStatePath, "utf8"));
+  // Active threads must never be re-archived on resume rejection, because thread/archive shuts down loaded threads.
+  assert.equal(afterFailState.threads.find((entry) => entry.id === seededThreadId).archived, false);
+});
+
+test("threadMode ephemeral skips persistence, falls back to mark-read on global resume, rejects explicit conflict, and snapshots queued mode", async () => {
+  function isolatedEnv(binDir, pluginDataDir) {
+    const env = buildEnv(binDir);
+    delete env.PLUGIN_DATA;
+    env.CODEX_PLUGIN_DATA = pluginDataDir;
+    return env;
+  }
+
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "review-ok");
+  initGitRepo(repo);
+  const env = isolatedEnv(binDir, pluginDataDir);
+
+  // Seed one saved thread first.
+  const savedTask = run("node", [SCRIPT, "task", "initial saved task"], { cwd: repo, env });
+  assert.equal(savedTask.status, 0, savedTask.stderr);
+  let fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const savedThreadId = fakeState.lastTurnStart.threadId;
+
+  // Switch global default to ephemeral.
+  const setEphemeral = run("node", [SCRIPT, "setup", "--thread-mode", "ephemeral"], { cwd: repo, env });
+  assert.equal(setEphemeral.status, 0, setEphemeral.stderr);
+
+  const ephTask = run("node", [SCRIPT, "task", "--json", "ephemeral run"], { cwd: repo, env });
+  assert.equal(ephTask.status, 0, ephTask.stderr);
+  const ephTaskJson = JSON.parse(ephTask.stdout);
+  assert.equal(ephTaskJson.threadId, null);
+  assert.equal(ephTaskJson.threadMode, "ephemeral");
+  fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const ephThread = fakeState.threads.find((entry) => entry.id === fakeState.lastTurnStart.threadId);
+  assert.equal(ephThread.ephemeral, true);
+
+  const ephStatusJson = run("node", [SCRIPT, "status", "--json"], { cwd: repo, env });
+  assert.equal(ephStatusJson.status, 0, ephStatusJson.stderr);
+  const parsedEphStatus = JSON.parse(ephStatusJson.stdout);
+  assert.equal(parsedEphStatus.latestFinished?.threadId ?? null, null);
+
+  const ephResultJson = run("node", [SCRIPT, "result", "--json"], { cwd: repo, env });
+  assert.equal(ephResultJson.status, 0, ephResultJson.stderr);
+  const parsedEphResult = JSON.parse(ephResultJson.stdout);
+  assert.equal(parsedEphResult.job?.threadId ?? null, null);
+  assert.equal(parsedEphResult.storedJob?.threadId ?? null, null);
+  assert.equal(parsedEphResult.storedJob?.result?.threadId ?? null, null);
+
+  const ephResult = run("node", [SCRIPT, "result"], { cwd: repo, env });
+  assert.equal(ephResult.status, 0, ephResult.stderr);
+  assert.doesNotMatch(ephResult.stdout, /Codex session ID:/);
+  assert.doesNotMatch(ephResult.stdout, /Resume in Codex:/);
+
+  // Explicit --resume under global ephemeral inherits mark-read and resumes the earlier saved thread.
+  const resumeUnderGlobalEphemeral = run("node", [SCRIPT, "task", "--resume", "continue saved"], { cwd: repo, env });
+  assert.equal(resumeUnderGlobalEphemeral.status, 0, resumeUnderGlobalEphemeral.stderr);
+  fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(fakeState.lastTurnStart.threadId, savedThreadId);
+  assert.equal(fakeState.threads.find((entry) => entry.id === savedThreadId).readState.firstUnread, null);
+
+  // Explicit --thread-mode ephemeral + --resume or --thread-id fails fast before creating a job.
+  const previousData = process.env.CODEX_PLUGIN_DATA;
+  const previousPluginData = process.env.PLUGIN_DATA;
+  process.env.CODEX_PLUGIN_DATA = pluginDataDir;
+  delete process.env.PLUGIN_DATA;
+  let jobsBefore = 0;
+  try {
+    jobsBefore = listJobs(repo).length;
+  } finally {
+    if (previousData === undefined) delete process.env.CODEX_PLUGIN_DATA;
+    else process.env.CODEX_PLUGIN_DATA = previousData;
+    if (previousPluginData !== undefined) process.env.PLUGIN_DATA = previousPluginData;
+  }
+  const conflict = run("node", [SCRIPT, "task", "--resume", "--thread-mode", "ephemeral", "nope"], { cwd: repo, env });
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /Cannot combine --thread-mode ephemeral with --resume or --thread-id/);
+
+  process.env.CODEX_PLUGIN_DATA = pluginDataDir;
+  delete process.env.PLUGIN_DATA;
+  try {
+    assert.equal(listJobs(repo).length, jobsBefore);
+  } finally {
+    if (previousData === undefined) delete process.env.CODEX_PLUGIN_DATA;
+    else process.env.CODEX_PLUGIN_DATA = previousData;
+    if (previousPluginData !== undefined) process.env.PLUGIN_DATA = previousPluginData;
+  }
+
+  // Enqueued background job snapshots its threadMode before a subsequent setup change.
+  const slowBinDir = makeTempDir();
+  const slowStatePath = path.join(slowBinDir, "fake-codex-state.json");
+  const slowPluginData = makeTempDir();
+  const slowRepo = makeTempDir();
+  installFakeCodex(slowBinDir, "slow-task");
+  initGitRepo(slowRepo);
+  const slowEnv = isolatedEnv(slowBinDir, slowPluginData);
+
+  assert.equal(run("node", [SCRIPT, "setup", "--thread-mode", "archive"], { cwd: slowRepo, env: slowEnv }).status, 0);
+  const bgLaunch = run("node", [SCRIPT, "task", "--background", "--json", "snapshot archive mode"], { cwd: slowRepo, env: slowEnv });
+  assert.equal(bgLaunch.status, 0, bgLaunch.stderr);
+  const bgJobId = JSON.parse(bgLaunch.stdout).jobId;
+  assert.ok(bgJobId);
+
+  // Immediately flip global mode to unread while the background job is still running.
+  assert.equal(run("node", [SCRIPT, "setup", "--thread-mode", "unread"], { cwd: slowRepo, env: slowEnv }).status, 0);
+
+  const waitRes = run("node", [SCRIPT, "status", bgJobId, "--wait", "--timeout-ms", "8000"], { cwd: slowRepo, env: slowEnv });
+  assert.equal(waitRes.status, 0, waitRes.stderr);
+  const slowState = JSON.parse(fs.readFileSync(slowStatePath, "utf8"));
+  assert.equal(slowState.archivedThreads.includes(slowState.lastTurnStart.threadId), true);
+});
+
+test("threadMode hardening: adversarial review stays ephemeral, manual unread conflict is preserved, blank flags fail, archived fallback is discovered, and late cancel during finalization preserves result", async (t) => {
+  function isolatedEnv(binDir, pluginDataDir) {
+    const env = buildEnv(binDir);
+    delete env.PLUGIN_DATA;
+    env.CODEX_PLUGIN_DATA = pluginDataDir;
+    return env;
+  }
+
+  // 1. Adversarial review creates an ephemeral thread even when persistThread is omitted.
+  const revRepo = makeTempDir();
+  const revBinDir = makeTempDir();
+  const revStatePath = path.join(revBinDir, "fake-codex-state.json");
+  installFakeCodex(revBinDir, "adversarial-clean");
+  initGitRepo(revRepo);
+  fs.writeFileSync(path.join(revRepo, "app.js"), "export const x = 1;\n");
+  run("git", ["add", "app.js"], { cwd: revRepo });
+  run("git", ["commit", "-m", "init"], { cwd: revRepo });
+  fs.writeFileSync(path.join(revRepo, "app.js"), "export const x = 2;\n");
+
+  const revRes = run("node", [SCRIPT, "adversarial-review", "--wait", "check x"], {
+    cwd: revRepo,
+    env: isolatedEnv(revBinDir, makeTempDir())
+  });
+  assert.equal(revRes.status, 0, revRes.stderr);
+  const revState = JSON.parse(fs.readFileSync(revStatePath, "utf8"));
+  const revThread = revState.threads.find((entry) => entry.id === revState.lastTurnStart.threadId);
+  assert.equal(revThread.ephemeral, true);
+
+  // 2. Manual unread conflict (firstUnread.type === "threadStart") is NOT overwritten by retry.
+  const manualRepo = makeTempDir();
+  const manualBinDir = makeTempDir();
+  const manualStatePath = path.join(manualBinDir, "fake-codex-state.json");
+  installFakeCodex(manualBinDir, "readstate-conflict-manual-unread");
+  initGitRepo(manualRepo);
+  const manualRes = run("node", [SCRIPT, "task", "respect manual unread"], {
+    cwd: manualRepo,
+    env: isolatedEnv(manualBinDir, makeTempDir())
+  });
+  assert.equal(manualRes.status, 0, manualRes.stderr);
+  const manualState = JSON.parse(fs.readFileSync(manualStatePath, "utf8"));
+  const manualThread = manualState.threads.find((entry) => entry.id === manualState.lastTurnStart.threadId);
+  assert.deepEqual(manualThread.readState.firstUnread, { type: "threadStart" });
+  assert.equal(manualState.readStateUpdates.length, 0);
+
+  // 3. Explicit blank --thread-mode= and whitespace-only --thread-id are rejected.
+  const blankMode = run("node", [SCRIPT, "setup", "--thread-mode="], {
+    cwd: manualRepo,
+    env: isolatedEnv(manualBinDir, makeTempDir())
+  });
+  assert.notEqual(blankMode.status, 0);
+  assert.match(blankMode.stderr, /Invalid thread mode/);
+
+  const blankThreadId = run("node", [SCRIPT, "task", "--thread-id", "   ", "--thread-mode", "ephemeral", "hi"], {
+    cwd: manualRepo,
+    env: isolatedEnv(manualBinDir, makeTempDir())
+  });
+  assert.notEqual(blankThreadId.status, 0);
+  assert.match(blankThreadId.stderr, /threadId must be a non-empty string/);
+
+  // 4. findLatestTaskThread discovers archived threads when local state.json is absent.
+  const archRepo = makeTempDir();
+  const archBinDir = makeTempDir();
+  const archPluginData = makeTempDir();
+  const archStatePath = path.join(archBinDir, "fake-codex-state.json");
+  installFakeCodex(archBinDir, "review-ok");
+  initGitRepo(archRepo);
+  const archEnv = isolatedEnv(archBinDir, archPluginData);
+  assert.equal(run("node", [SCRIPT, "task", "--thread-mode", "archive", "archived discovery"], { cwd: archRepo, env: archEnv }).status, 0);
+  const archState = JSON.parse(fs.readFileSync(archStatePath, "utf8"));
+  const archThreadId = archState.lastTurnStart.threadId;
+
+  const prevArchPath = process.env.PATH;
+  const prevArchPluginData = process.env.PLUGIN_DATA;
+  const prevArchCodexData = process.env.CODEX_PLUGIN_DATA;
+  const prevArchEndpoint = process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+  const sep = process.platform === "win32" ? ";" : ":";
+  delete process.env.PLUGIN_DATA;
+  delete process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+  process.env.CODEX_PLUGIN_DATA = archPluginData;
+  process.env.PATH = `${archBinDir}${sep}${prevArchPath ?? ""}`;
+  try {
+    const discovered = await findLatestTaskThread(fs.realpathSync.native(archRepo));
+    assert.equal(discovered?.id, archThreadId);
+  } finally {
+    if (prevArchPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevArchPath;
+    if (prevArchPluginData !== undefined) process.env.PLUGIN_DATA = prevArchPluginData;
+    if (prevArchCodexData === undefined) delete process.env.CODEX_PLUGIN_DATA;
+    else process.env.CODEX_PLUGIN_DATA = prevArchCodexData;
+    if (prevArchEndpoint !== undefined) process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT = prevArchEndpoint;
+  }
+
+  // 5. Late cancelJob during post-turn slow-readstate finalization fails cleanly and preserves result.
+  const lateRepo = makeTempDir();
+  const lateBinDir = makeTempDir();
+  const latePluginData = makeTempDir();
+  installFakeCodex(lateBinDir, "slow-readstate");
+  initGitRepo(lateRepo);
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const prevCodexData = process.env.CODEX_PLUGIN_DATA;
+  const prevPath2 = process.env.PATH;
+  const prevEndpoint2 = process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+  delete process.env.PLUGIN_DATA;
+  delete process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+  process.env.CODEX_PLUGIN_DATA = latePluginData;
+  process.env.PATH = `${lateBinDir}${sep}${prevPath2 ?? ""}`;
+  try {
+    let sawFinalizing = false;
+    let taskJobId = null;
+    const taskPromise = runTask({
+      cwd: lateRepo,
+      prompt: "late cancel test",
+      inProcess: true,
+      onProgress: () => {
+        if (!taskJobId) {
+          taskJobId = listJobs(lateRepo)[0]?.id ?? null;
+        }
+      }
+    });
+    await waitFor(() => {
+      const latest = listJobs(lateRepo)[0];
+      if (latest?.turnCompletedAt) {
+        taskJobId = latest.id;
+        sawFinalizing = true;
+        return true;
+      }
+      return false;
+    }, { timeoutMs: 4000, intervalMs: 20 });
+    assert.equal(sawFinalizing, true);
+    await assert.rejects(
+      () => cancelJob({ cwd: lateRepo, jobId: taskJobId }),
+      /already finished its turn and is finalizing/
+    );
+    const completed = await taskPromise;
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.exitStatus, 0);
+    const stored = getResult({ cwd: lateRepo, jobId: completed.jobId });
+    assert.equal(stored.payload.job.status, "completed");
+    assert.match(stored.rendered, /Handled the requested task/);
+  } finally {
+    const lateBroker = loadBrokerSession(lateRepo);
+    if (lateBroker?.endpoint) {
+      await sendBrokerShutdown(lateBroker.endpoint).catch(() => {});
+      teardownBrokerSession(lateBroker);
+    }
+    clearBrokerSession(lateRepo);
+    if (prevPath2 === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath2;
+    if (prevPluginData !== undefined) process.env.PLUGIN_DATA = prevPluginData;
+    if (prevCodexData === undefined) delete process.env.CODEX_PLUGIN_DATA;
+    else process.env.CODEX_PLUGIN_DATA = prevCodexData;
+    if (prevEndpoint2 !== undefined) process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT = prevEndpoint2;
+  }
+
+  // 6. Broker path preserves error.data so readStateConflict retries over shared broker.
+  if (await canConnectLocalSockets()) {
+    const brokerRepo = makeTempDir();
+    const brokerBinDir = makeTempDir();
+    const brokerPluginData = makeTempDir();
+    const brokerStatePath = path.join(brokerBinDir, "fake-codex-state.json");
+    installFakeCodex(brokerBinDir, "readstate-conflict-once");
+    initGitRepo(brokerRepo);
+    const sessionDir = createBrokerSessionDir();
+    const endpoint = createBrokerEndpoint(sessionDir);
+    const pidFile = path.join(sessionDir, "broker.pid");
+    const logFile = path.join(sessionDir, "broker.log");
+    const brokerScript = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
+    const brokerEnv = isolatedEnv(brokerBinDir, brokerPluginData);
+    const brokerChild = spawnBrokerProcess({
+      scriptPath: brokerScript,
+      cwd: brokerRepo,
+      endpoint,
+      pidFile,
+      logFile,
+      env: brokerEnv
+    });
+    t.after(async () => {
+      await sendBrokerShutdown(endpoint).catch(() => {});
+      teardownBrokerSession({ endpoint, pidFile, logFile, sessionDir, pid: brokerChild.pid ?? null });
+    });
+    assert.equal(await waitForBrokerEndpoint(endpoint, 5000), true);
+    const brokerTaskRes = run("node", [SCRIPT, "task", "broker conflict retry"], {
+      cwd: brokerRepo,
+      env: { ...brokerEnv, CODEX_COMPANION_APP_SERVER_ENDPOINT: endpoint }
+    });
+    assert.equal(brokerTaskRes.status, 0, brokerTaskRes.stderr);
+    const brokerState = JSON.parse(fs.readFileSync(brokerStatePath, "utf8"));
+    const brokerThread = brokerState.threads.find((entry) => entry.id === brokerState.lastTurnStart.threadId);
+    assert.equal(brokerThread.readState.firstUnread, null);
+    assert.equal(brokerState.readStateUpdates.length, 1);
+  }
+});
+
+test("broker protocol compatibility avoids reusing legacy brokers without experimentalApi while preserving allowDirectFallback: false", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
+
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  initGitRepo(repo);
+
+  // 1. Legacy broker.json (missing protocolVersion) is not reused and not killed/deleted by ensureBrokerSession.
+  const legacyDir = createBrokerSessionDir();
+  const legacyEndpoint = createBrokerEndpoint(legacyDir);
+  const legacySocketPath = parseBrokerEndpoint(legacyEndpoint).path;
+  const legacyServer = net.createServer((socket) => {
+    socket.setEncoding("utf8");
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += chunk;
+      let idx = buf.indexOf("\n");
+      while (idx !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        idx = buf.indexOf("\n");
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          socket.write(`${JSON.stringify({ id: msg.id, result: { userAgent: "codex-companion-broker" } })}\n`);
+        }
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    legacyServer.once("error", reject);
+    legacyServer.listen(legacySocketPath, resolve);
+  });
+  let killCalled = false;
+  t.after(async () => {
+    await new Promise((resolve) => legacyServer.close(resolve));
+    teardownBrokerSession({ endpoint: legacyEndpoint, sessionDir: legacyDir, pidFile: null, logFile: null });
+    clearBrokerSession(repo);
+  });
+
+  saveBrokerSession(repo, {
+    endpoint: legacyEndpoint,
+    sessionDir: legacyDir,
+    pid: process.pid
+  });
+
+  const resolved = await ensureBrokerSession(repo, {
+    killProcess: () => {
+      killCalled = true;
+    }
+  });
+  assert.equal(resolved, null);
+  assert.equal(killCalled, false);
+  assert.equal(loadBrokerSession(repo)?.endpoint, legacyEndpoint);
+
+  // 2. Pinned legacy broker falls back cleanly to direct client when allowDirectFallback is enabled.
+  const directFallbackClient = await CodexAppServerClient.connect(repo, {
+    brokerEndpoint: legacyEndpoint,
+    env: buildEnv(binDir)
+  });
+  try {
+    assert.equal(directFallbackClient.transport, "direct");
+  } finally {
+    await directFallbackClient.close();
+  }
+
+  // 3. allowDirectFallback: false (used by turn/interrupt) still connects to the legacy broker.
+  const interruptClient = await CodexAppServerClient.connect(repo, {
+    brokerEndpoint: legacyEndpoint,
+    allowDirectFallback: false,
+    env: buildEnv(binDir)
+  });
+  try {
+    assert.equal(interruptClient.transport, "broker");
+  } finally {
+    await interruptClient.close();
+  }
+
+  // 4. Freshly spawned broker records BROKER_PROTOCOL_VERSION.
+  clearBrokerSession(repo);
+  const freshBroker = await ensureBrokerSession(repo, { env: buildEnv(binDir) });
+  t.after(async () => {
+    if (freshBroker?.endpoint) {
+      await sendBrokerShutdown(freshBroker.endpoint).catch(() => {});
+      teardownBrokerSession(freshBroker);
+    }
+    clearBrokerSession(repo);
+  });
+  assert.equal(freshBroker?.protocolVersion, BROKER_PROTOCOL_VERSION);
 });

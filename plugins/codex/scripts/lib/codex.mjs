@@ -8,9 +8,10 @@
  * @typedef {import("./app-server-protocol").ThreadStartParams} ThreadStartParams
  * @typedef {import("./app-server-protocol").Turn} Turn
  * @typedef {import("./app-server-protocol").UserInput} UserInput
- * @typedef {((update: string | { message: string, phase: string | null, threadId?: string | null, turnId?: string | null, stderrMessage?: string | null, logTitle?: string | null, logBody?: string | null }) => void)} ProgressReporter
+ * @typedef {((update: string | { message: string, phase: string | null, threadId?: string | null, turnId?: string | null, threadArchived?: boolean | "unknown", threadArchiveObservedAt?: string | null, stderrMessage?: string | null, logTitle?: string | null, logBody?: string | null }) => void)} ProgressReporter
  * @typedef {{
  *   threadId: string,
+ *   ephemeral: boolean,
  *   rootThreadId: string,
  *   threadIds: Set<string>,
  *   threadTurnIds: Map<string, string>,
@@ -22,6 +23,7 @@
  *   rejectCompletion: (error: unknown) => void,
  *   finalTurn: Turn | null,
  *   completed: boolean,
+ *   inferred: boolean,
  *   aborted: boolean,
  *   finalAnswerSeen: boolean,
  *   sawSubagentActivity: boolean,
@@ -44,14 +46,17 @@ import path from "node:path";
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { loadBrokerSession } from "./broker-lifecycle.mjs";
+import { BROKER_PROTOCOL_VERSION, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "antigravity_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
 const INFERRED_COMPLETION_GRACE_MS = 750;
 const TURN_INTERRUPT_TIMEOUT_MS = 4000;
+const THREAD_FINALIZE_TIMEOUT_MS = 4000;
+const THREAD_ARCHIVE_TIMEOUT_MS = 12000;
 const AUTH_STATUS_REQUEST_TIMEOUT_MS = 10000;
+const SETTLED_TURN_STATUSES = new Set(["completed", "failed"]);
 const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 
@@ -246,11 +251,25 @@ function emitLogEvent(onProgress, options = {}) {
   });
 }
 
+/** Replaces known ephemeral thread IDs in diagnostic strings with a redacted placeholder. */
+function sanitizeEphemeralText(text, threadIds) {
+  if (typeof text !== "string" || !text || !threadIds) {
+    return text;
+  }
+  let sanitized = text;
+  for (const id of threadIds) {
+    if (typeof id === "string" && id) {
+      sanitized = sanitized.split(id).join("[ephemeral]");
+    }
+  }
+  return sanitized;
+}
+
 function labelForThread(state, threadId) {
   if (!threadId || threadId === state.rootThreadId || threadId === state.threadId) {
     return null;
   }
-  return state.threadLabels.get(threadId) ?? threadId;
+  return state.threadLabels.get(threadId) ?? (state.ephemeral ? "subagent" : threadId);
 }
 
 function registerThread(state, threadId, options = {}) {
@@ -287,7 +306,13 @@ function describeStartedItem(state, item) {
     case "dynamicToolCall":
       return { message: `Running tool: ${item.tool}.`, phase: "investigating" };
     case "collabAgentToolCall": {
-      const subagents = (item.receiverThreadIds ?? []).map((threadId) => labelForThread(state, threadId) ?? threadId);
+      const subagents = (item.receiverThreadIds ?? []).map((threadId) => {
+        const label = labelForThread(state, threadId);
+        if (label) {
+          return label;
+        }
+        return state.ephemeral ? (threadId === state.threadId ? "parent" : "subagent") : threadId;
+      });
       const summary =
         subagents.length > 0
           ? `Starting subagent ${subagents.join(", ")} via collaboration tool: ${item.tool}.`
@@ -323,7 +348,13 @@ function describeCompletedItem(state, item) {
     case "dynamicToolCall":
       return { message: `Tool ${item.tool} ${item.status}.`, phase: "investigating" };
     case "collabAgentToolCall": {
-      const subagents = (item.receiverThreadIds ?? []).map((threadId) => labelForThread(state, threadId) ?? threadId);
+      const subagents = (item.receiverThreadIds ?? []).map((threadId) => {
+        const label = labelForThread(state, threadId);
+        if (label) {
+          return label;
+        }
+        return state.ephemeral ? (threadId === state.threadId ? "parent" : "subagent") : threadId;
+      });
       const summary =
         subagents.length > 0
           ? `Subagent ${subagents.join(", ")} ${item.status}.`
@@ -346,10 +377,13 @@ function createTurnCaptureState(threadId, options = {}) {
     rejectCompletion = reject;
   });
 
+  const threadIds = options.threadIds instanceof Set ? options.threadIds : new Set();
+  threadIds.add(threadId);
   return {
     threadId,
+    ephemeral: Boolean(options.ephemeral),
     rootThreadId: threadId,
-    threadIds: new Set([threadId]),
+    threadIds,
     threadTurnIds: new Map(),
     threadLabels: new Map(),
     turnId: null,
@@ -359,6 +393,7 @@ function createTurnCaptureState(threadId, options = {}) {
     rejectCompletion,
     finalTurn: null,
     completed: false,
+    inferred: false,
     aborted: false,
     finalAnswerSeen: false,
     sawSubagentActivity: false,
@@ -390,6 +425,7 @@ function completeTurn(state, turn = null, options = {}) {
 
   clearCompletionTimer(state);
   state.completed = true;
+  state.inferred = Boolean(options.inferred);
 
   if (turn) {
     state.finalTurn = turn;
@@ -469,14 +505,15 @@ function recordItem(state, item, lifecycle, threadId = null) {
   }
 
   if (item.type === "agentMessage") {
+    const safeText = state.ephemeral ? sanitizeEphemeralText(item.text ?? "", state.threadIds) : (item.text ?? "");
     state.messages.push({
       lifecycle,
       phase: item.phase ?? null,
-      text: item.text ?? ""
+      text: safeText
     });
-    if (item.text) {
+    if (safeText) {
       if (!threadId || threadId === state.threadId) {
-        state.lastAgentMessage = item.text;
+        state.lastAgentMessage = safeText;
         if (lifecycle === "completed" && item.phase === "final_answer") {
           state.finalAnswerSeen = true;
           scheduleInferredCompletion(state);
@@ -485,11 +522,11 @@ function recordItem(state, item, lifecycle, threadId = null) {
       if (lifecycle === "completed") {
         const sourceLabel = labelForThread(state, threadId);
         emitLogEvent(state.onProgress, {
-          message: sourceLabel ? `Subagent ${sourceLabel}: ${shorten(item.text, 96)}` : `Assistant message captured: ${shorten(item.text, 96)}`,
+          message: sourceLabel ? `Subagent ${sourceLabel}: ${shorten(safeText, 96)}` : `Assistant message captured: ${shorten(safeText, 96)}`,
           stderrMessage: null,
           phase: item.phase === "final_answer" ? "finalizing" : null,
           logTitle: sourceLabel ? `Subagent ${sourceLabel} message` : "Assistant message",
-          logBody: item.text
+          logBody: safeText
         });
       }
     }
@@ -511,7 +548,10 @@ function recordItem(state, item, lifecycle, threadId = null) {
   }
 
   if (item.type === "reasoning" && lifecycle === "completed") {
-    const nextSections = extractReasoningSections(item.summary);
+    const rawSections = extractReasoningSections(item.summary);
+    const nextSections = state.ephemeral
+      ? rawSections.map((section) => sanitizeEphemeralText(section, state.threadIds))
+      : rawSections;
     state.reasoningSummary = mergeReasoningSections(state.reasoningSummary, nextSections);
     if (nextSections.length > 0) {
       const sourceLabel = labelForThread(state, threadId);
@@ -590,11 +630,15 @@ function applyTurnNotification(state, message) {
       break;
     case "error": {
       const errorThreadId = message.params.threadId ?? null;
+      const rawErrorMessage = message.params.error?.message ?? "";
+      const safeErrorMessage = state.ephemeral ? sanitizeEphemeralText(rawErrorMessage, state.threadIds) : rawErrorMessage;
       if (errorThreadId === state.threadId && !message.params.willRetry) {
-        state.error = message.params.error;
-        emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
+        state.error = state.ephemeral
+          ? { ...message.params.error, message: safeErrorMessage }
+          : message.params.error;
+        emitProgress(state.onProgress, `Codex error: ${safeErrorMessage}`, "failed");
       } else {
-        emitProgress(state.onProgress, `Codex notice: ${message.params.error.message}`, null);
+        emitProgress(state.onProgress, `Codex notice: ${safeErrorMessage}`, null);
       }
       break;
     }
@@ -797,6 +841,209 @@ async function resumeThread(client, threadId, cwd, options = {}) {
   return client.request("thread/resume", buildResumeParams(threadId, cwd, options));
 }
 
+/** Checks whether an app-server resume error indicates that the target thread is archived. */
+function isArchivedThreadError(error) {
+  return /\bis archived\b/i.test(String(error?.message ?? error ?? ""));
+}
+
+/** Checks whether the given turn ID is positively confirmed as the latest recorded turn on the thread. */
+function isLatestThreadTurn(thread, turnId, options = {}) {
+  if (!turnId) {
+    return false;
+  }
+  const turns = thread?.turns;
+  if (!Array.isArray(turns) || turns.length === 0) {
+    return false;
+  }
+  const latestTurn = turns[turns.length - 1];
+  if (latestTurn?.id !== turnId) {
+    return false;
+  }
+  if (options.requireSettled && !SETTLED_TURN_STATUSES.has(latestTurn?.status)) {
+    return false;
+  }
+  return true;
+}
+
+/** Captures a thread's turn-history identity (count and latest turn ID) for rollback guards. */
+function captureHistoryIdentity(thread) {
+  if (!Array.isArray(thread?.turns)) {
+    return null;
+  }
+  const turns = thread.turns;
+  return {
+    count: turns.length,
+    latestTurnId: turns.length > 0 ? (turns[turns.length - 1]?.id ?? null) : null
+  };
+}
+
+/** Checks whether two captured turn-history identities match. */
+function sameHistoryIdentity(left, right) {
+  return Boolean(left && right && left.count === right.count && left.latestTurnId === right.latestTurnId);
+}
+
+/** Marks a durable Codex thread as read via experimental readState RPC, revalidating once on matching-turn conflict. */
+async function markThreadReadBestEffort(client, threadId, options = {}) {
+  const { turnId = null } = options;
+  const matchesCurrentTurn = (candidate) =>
+    Boolean(turnId) &&
+    candidate?.firstUnread?.type === "turn" &&
+    candidate.firstUnread.turnId === turnId;
+  const readThreadState = async () =>
+    client.request(
+      "thread/read",
+      { threadId, includeTurns: true },
+      { timeoutMs: THREAD_FINALIZE_TIMEOUT_MS }
+    );
+  const canSafelyMarkRead = (readResponse) => {
+    if (!isThreadConfirmedIdle(readResponse?.thread)) {
+      return { ok: false, alreadyRead: false, revision: null };
+    }
+    const readState = readResponse?.readState ?? null;
+    if (!readState || readState.firstUnread == null || typeof readState.revision !== "string" || !readState.revision) {
+      return { ok: false, alreadyRead: Boolean(readState && readState.firstUnread == null), revision: null };
+    }
+    if (!matchesCurrentTurn(readState) || !isLatestThreadTurn(readResponse?.thread, turnId, { requireSettled: true })) {
+      return { ok: false, alreadyRead: false, revision: null };
+    }
+    return { ok: true, alreadyRead: false, revision: readState.revision };
+  };
+
+  try {
+    const readResponse = await readThreadState();
+    const initial = canSafelyMarkRead(readResponse);
+    if (!initial.ok) {
+      return { markedRead: initial.alreadyRead };
+    }
+    try {
+      await client.request(
+        "thread/readState/update",
+        {
+          threadId,
+          operation: { type: "read" },
+          expectedRevision: initial.revision
+        },
+        { timeoutMs: THREAD_FINALIZE_TIMEOUT_MS }
+      );
+      return { markedRead: true };
+    } catch (updateError) {
+      const rpcError = /** @type {Error & { data?: { reason?: string, readState?: { firstUnread?: { type?: string, turnId?: string } | null, revision?: string }, data?: { reason?: string, readState?: { firstUnread?: { type?: string, turnId?: string } | null, revision?: string } } } }} */ (updateError)?.data;
+      const errorData = rpcError?.data ?? rpcError;
+      const latestReadState = errorData?.readState ?? null;
+      if (latestReadState && latestReadState.firstUnread == null) {
+        return { markedRead: true };
+      }
+      if (errorData?.reason === "readStateConflict") {
+        const refreshed = await readThreadState();
+        const retryCheck = canSafelyMarkRead(refreshed);
+        if (!retryCheck.ok) {
+          return { markedRead: retryCheck.alreadyRead };
+        }
+        await client.request(
+          "thread/readState/update",
+          {
+            threadId,
+            operation: { type: "read" },
+            expectedRevision: retryCheck.revision
+          },
+          { timeoutMs: THREAD_FINALIZE_TIMEOUT_MS }
+        );
+        return { markedRead: true };
+      }
+      return { markedRead: false };
+    }
+  } catch {
+    return { markedRead: false };
+  }
+}
+
+/** Checks whether a thread/read response positively confirms the thread is loaded and idle with no active turn. */
+function isThreadConfirmedIdle(thread) {
+  if (thread?.status?.type !== "idle") {
+    return false;
+  }
+  if (Array.isArray(thread?.turns) && thread.turns.some((turn) => turn?.status === "inProgress")) {
+    return false;
+  }
+  return true;
+}
+
+/** Archives a durable Codex thread best-effort without failing the parent operation. */
+async function archiveThreadBestEffort(client, threadId) {
+  try {
+    await client.request("thread/archive", { threadId }, { timeoutMs: THREAD_ARCHIVE_TIMEOUT_MS });
+    return { threadArchived: true };
+  } catch (error) {
+    if (isArchivedThreadError(error)) {
+      return { threadArchived: true };
+    }
+    if (error?.code === "ETIMEDOUT" || /\btimed out\b/i.test(String(error?.message ?? error ?? ""))) {
+      return { threadArchived: "unknown" };
+    }
+    return { threadArchived: false };
+  }
+}
+
+/** Applies post-turn durable thread finalization (mark-read or archive) best-effort. */
+async function finalizeDurableThread(client, threadId, threadMode, options = {}) {
+  const { turnId = null, inferred = false, turnStatus = null } = options;
+  if (!threadId || !threadMode || threadMode === "ephemeral" || threadMode === "unread") {
+    return { markedRead: false, threadArchived: undefined, archiveSkipped: false, archiveObservedAt: null };
+  }
+  if (threadMode === "archive") {
+    try {
+      const readResponse = await client.request(
+        "thread/read",
+        { threadId, includeTurns: true },
+        { timeoutMs: THREAD_FINALIZE_TIMEOUT_MS }
+      );
+      if (!isThreadConfirmedIdle(readResponse?.thread) || !isLatestThreadTurn(readResponse?.thread, turnId, { requireSettled: true })) {
+        return { markedRead: false, threadArchived: undefined, archiveSkipped: true, archiveObservedAt: null };
+      }
+    } catch {
+      return { markedRead: false, threadArchived: undefined, archiveSkipped: true, archiveObservedAt: null };
+    }
+    const archived = await archiveThreadBestEffort(client, threadId);
+    return {
+      markedRead: false,
+      ...archived,
+      archiveSkipped: false,
+      archiveObservedAt: new Date().toISOString()
+    };
+  }
+  if (threadMode === "mark-read") {
+    if (turnStatus && !SETTLED_TURN_STATUSES.has(turnStatus)) {
+      return { markedRead: false, threadArchived: undefined, archiveSkipped: false, archiveObservedAt: null };
+    }
+    const marked = await markThreadReadBestEffort(client, threadId, { turnId, inferred });
+    return { threadArchived: undefined, archiveSkipped: false, archiveObservedAt: null, ...marked };
+  }
+  return { markedRead: false, threadArchived: undefined, archiveSkipped: false, archiveObservedAt: null };
+}
+
+/** Checks whether a thread/list error indicates an unsupported archived filter on older CLIs. */
+function isUnsupportedArchivedFilterError(error) {
+  const rpcCode = /** @type {Error & { rpcCode?: number, code?: string }} */ (error)?.rpcCode;
+  const code = /** @type {Error & { code?: string }} */ (error)?.code;
+  if (
+    rpcCode === BROKER_BUSY_RPC_CODE ||
+    code === "ENOENT" ||
+    code === "ECONNREFUSED" ||
+    code === "EPERM" ||
+    code === "EACCES" ||
+    code === "EPIPE" ||
+    code === "ECONNRESET"
+  ) {
+    return false;
+  }
+  if (rpcCode === -32602) {
+    return true;
+  }
+  return /unknown field|unknown variant|unexpected.*archived|invalid params|unsupported/i.test(
+    String(error?.message ?? error ?? "")
+  );
+}
+
 function buildResultStatus(turnState) {
   return turnState.finalTurn?.status === "completed" ? 0 : 1;
 }
@@ -963,7 +1210,9 @@ export function getCodexAvailability(cwd) {
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
   const envEndpoint = env?.[BROKER_ENDPOINT_ENV] ?? null;
-  let sessionEndpoint = envEndpoint ? null : loadBrokerSession(cwd)?.endpoint ?? null;
+  const savedSession = envEndpoint ? null : loadBrokerSession(cwd);
+  let sessionEndpoint =
+    savedSession?.protocolVersion === BROKER_PROTOCOL_VERSION ? (savedSession.endpoint ?? null) : null;
   if (sessionEndpoint) {
     try {
       const target = parseBrokerEndpoint(sessionEndpoint);
@@ -1163,74 +1412,305 @@ export async function runAppServerTurn(cwd, options = {}) {
     cwd,
     async (client) => {
       let threadId;
+      let unarchivedForResume = false;
+      const effectivePersist = options.resumeThreadId
+        ? true
+        : Boolean(options.persistThread) && options.threadMode !== "ephemeral";
+      const knownEphemeralIds = new Set();
+      let preTurnHistory = null;
+      let archiveObservedAt = null;
+
+      const restoreArchiveOnFailure = async (err) => {
+        if (!unarchivedForResume) {
+          return;
+        }
+        const targetThreadId = threadId ?? options.resumeThreadId;
+        if (!targetThreadId) {
+          return;
+        }
+        const attachArchiveOutcome = (outcome, observedAt = new Date().toISOString()) => {
+          if (err && typeof err === "object") {
+            err.threadArchived = outcome;
+            err.threadId = targetThreadId;
+            if (observedAt) {
+              err.threadArchiveObservedAt = observedAt;
+            }
+          }
+        };
+        if (client.closing || client.exitResolved || !preTurnHistory) {
+          attachArchiveOutcome(false, archiveObservedAt);
+          return;
+        }
+        try {
+          const readResponse = await client.request(
+            "thread/read",
+            { threadId: targetThreadId, includeTurns: true },
+            { timeoutMs: THREAD_FINALIZE_TIMEOUT_MS }
+          );
+          if (
+            !isThreadConfirmedIdle(readResponse?.thread) ||
+            !sameHistoryIdentity(captureHistoryIdentity(readResponse?.thread), preTurnHistory)
+          ) {
+            attachArchiveOutcome(false, archiveObservedAt);
+            return;
+          }
+        } catch {
+          attachArchiveOutcome(false, archiveObservedAt);
+          return;
+        }
+        const restored = await archiveThreadBestEffort(client, targetThreadId);
+        if (restored.threadArchived === true || restored.threadArchived === "unknown") {
+          attachArchiveOutcome(restored.threadArchived, new Date().toISOString());
+        } else {
+          attachArchiveOutcome(false, archiveObservedAt);
+        }
+      };
 
       if (options.resumeThreadId) {
         emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
-        const response = await resumeThread(client, options.resumeThreadId, cwd, {
-          model: options.model,
-          sandbox: options.sandbox,
-          ephemeral: false
-        });
+        let response;
+        try {
+          response = await resumeThread(client, options.resumeThreadId, cwd, {
+            model: options.model,
+            sandbox: options.sandbox,
+            ephemeral: false
+          });
+        } catch (error) {
+          if (!isArchivedThreadError(error)) {
+            throw error;
+          }
+          try {
+            await client.request(
+              "thread/unarchive",
+              { threadId: options.resumeThreadId },
+              { timeoutMs: THREAD_FINALIZE_TIMEOUT_MS }
+            );
+          } catch (unarchiveError) {
+            const isTimeout =
+              unarchiveError?.code === "ETIMEDOUT" ||
+              /\btimed out\b/i.test(String(unarchiveError?.message ?? ""));
+            if (isTimeout && unarchiveError && typeof unarchiveError === "object") {
+              unarchiveError.threadId = options.resumeThreadId;
+              unarchiveError.threadArchived = "unknown";
+              unarchiveError.threadArchiveObservedAt = new Date().toISOString();
+            }
+            throw unarchiveError;
+          }
+          unarchivedForResume = true;
+          archiveObservedAt = new Date().toISOString();
+          emitProgress(options.onProgress, `Unarchived thread ${options.resumeThreadId}.`, "starting", {
+            threadId: options.resumeThreadId,
+            threadArchived: false,
+            threadArchiveObservedAt: archiveObservedAt
+          });
+          try {
+            const snapshot = await client.request(
+              "thread/read",
+              { threadId: options.resumeThreadId, includeTurns: true },
+              { timeoutMs: THREAD_FINALIZE_TIMEOUT_MS }
+            );
+            preTurnHistory = captureHistoryIdentity(snapshot?.thread);
+          } catch {
+            preTurnHistory = null;
+          }
+          try {
+            response = await resumeThread(client, options.resumeThreadId, cwd, {
+              model: options.model,
+              sandbox: options.sandbox,
+              ephemeral: false
+            });
+          } catch (retryError) {
+            await restoreArchiveOnFailure(retryError);
+            throw retryError;
+          }
+        }
         threadId = response.thread.id;
+        const resumeHistory = captureHistoryIdentity(response.thread);
+        if (preTurnHistory && resumeHistory && !sameHistoryIdentity(preTurnHistory, resumeHistory)) {
+          preTurnHistory = null;
+        } else if (!preTurnHistory && resumeHistory) {
+          preTurnHistory = resumeHistory;
+        }
+        if (response.thread?.ephemeral === true) {
+          const ephemeralError = new Error(`Cannot resume ephemeral Codex thread ${threadId}.`);
+          await restoreArchiveOnFailure(ephemeralError);
+          throw ephemeralError;
+        }
         const hasActiveTurn =
           response.thread?.status?.type === "active" ||
           (Array.isArray(response.thread?.turns) && response.thread.turns.some((turn) => turn?.status === "inProgress"));
         if (hasActiveTurn) {
-          throw new Error(
-            `Codex thread ${threadId} has an active turn. Wait for the turn to finish or cancel it before resuming the thread.`
+          // Never re-archive a thread with an active turn, since thread/archive shuts down loaded threads.
+          const activeError = /** @type {Error & { threadId?: string, threadArchived?: boolean, threadArchiveObservedAt?: string | null }} */ (
+            new Error(
+              `Codex thread ${threadId} has an active turn. Wait for the turn to finish or cancel it before resuming the thread.`
+            )
           );
+          if (unarchivedForResume) {
+            activeError.threadId = threadId;
+            activeError.threadArchived = false;
+            activeError.threadArchiveObservedAt = archiveObservedAt;
+          }
+          throw activeError;
         }
       } else {
         emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
         const response = await startThread(client, cwd, {
           model: options.model,
           sandbox: options.sandbox,
-          ephemeral: options.persistThread ? false : true,
-          threadName: options.persistThread ? options.threadName : options.threadName ?? null
+          ephemeral: effectivePersist ? false : true,
+          threadName: effectivePersist ? options.threadName : options.threadName ?? null
         });
         threadId = response.thread.id;
+        if (effectivePersist) {
+          archiveObservedAt = new Date().toISOString();
+        } else if (threadId) {
+          knownEphemeralIds.add(threadId);
+        }
       }
 
-      emitProgress(options.onProgress, `Thread ready (${threadId}).`, "starting", {
-        threadId
-      });
+      emitProgress(
+        options.onProgress,
+        effectivePersist ? `Thread ready (${threadId}).` : "Ephemeral thread ready.",
+        "starting",
+        { threadId }
+      );
 
       const prompt = options.prompt?.trim() || options.defaultPrompt || "";
       if (!prompt) {
-        throw new Error("A prompt is required for this Codex run.");
+        const missingPromptError = new Error("A prompt is required for this Codex run.");
+        await restoreArchiveOnFailure(missingPromptError);
+        throw missingPromptError;
       }
 
-      const turnState = await captureTurn(
-        client,
-        threadId,
-        () =>
-          client.request("turn/start", {
-            threadId,
-            input: buildTurnInput(prompt),
-            model: options.model ?? null,
-            effort: options.effort ?? null,
-            sandboxPolicy: options.sandboxPolicy ?? buildTurnSandboxPolicy(options.sandbox ?? "read-only", cwd),
-            outputSchema: options.outputSchema ?? null
-          }),
-        {
-          onProgress: options.onProgress,
-          signal: options.signal ?? null
+      let turnStartDispatched = false;
+      let turnStarted = false;
+      let turnStartRejected = false;
+      let turnState;
+      try {
+        turnState = await captureTurn(
+          client,
+          threadId,
+          async () => {
+            turnStartDispatched = true;
+            try {
+              const startResponse = await client.request("turn/start", {
+                threadId,
+                input: buildTurnInput(prompt),
+                model: options.model ?? null,
+                effort: options.effort ?? null,
+                sandboxPolicy: options.sandboxPolicy ?? buildTurnSandboxPolicy(options.sandbox ?? "read-only", cwd),
+                outputSchema: options.outputSchema ?? null
+              });
+              turnStarted = true;
+              return startResponse;
+            } catch (startError) {
+              turnStartRejected = true;
+              throw startError;
+            }
+          },
+          {
+            onProgress: options.onProgress,
+            signal: options.signal ?? null,
+            ephemeral: !effectivePersist,
+            threadIds: !effectivePersist ? knownEphemeralIds : undefined
+          }
+        );
+      } catch (error) {
+        if (!turnStarted && (!turnStartDispatched || turnStartRejected)) {
+          await restoreArchiveOnFailure(error);
+        } else if (unarchivedForResume && error && typeof error === "object") {
+          const taggedError = /** @type {Error & { threadId?: string, threadArchived?: boolean, threadArchiveObservedAt?: string | null }} */ (error);
+          taggedError.threadId = threadId ?? options.resumeThreadId;
+          taggedError.threadArchived = false;
+          if (archiveObservedAt) {
+            taggedError.threadArchiveObservedAt = archiveObservedAt;
+          }
         }
-      );
+        if (!effectivePersist && knownEphemeralIds.size > 0 && error instanceof Error && typeof error.message === "string") {
+          error.message = sanitizeEphemeralText(error.message, knownEphemeralIds);
+        }
+        throw error;
+      }
 
-      return {
+      const ephemeralIds = !effectivePersist ? new Set([threadId, ...knownEphemeralIds, ...turnState.threadIds]) : null;
+      const rawTurnError = turnState.error ?? turnState.finalTurn?.error ?? null;
+      const safeTurnError =
+        ephemeralIds &&
+        rawTurnError &&
+        typeof rawTurnError === "object" &&
+        "message" in rawTurnError &&
+        typeof rawTurnError.message === "string"
+          ? { ...rawTurnError, message: sanitizeEphemeralText(rawTurnError.message, ephemeralIds) }
+          : rawTurnError;
+      const rawStderr = cleanCodexStderr(client.stderr);
+      const safeStderr = ephemeralIds ? sanitizeEphemeralText(rawStderr, ephemeralIds) : rawStderr;
+      const safeFinalMessage = ephemeralIds
+        ? sanitizeEphemeralText(turnState.lastAgentMessage, ephemeralIds)
+        : turnState.lastAgentMessage;
+      const safeReasoningSummary = ephemeralIds
+        ? turnState.reasoningSummary.map((section) => sanitizeEphemeralText(section, ephemeralIds))
+        : turnState.reasoningSummary;
+
+      const preFinalResult = {
         status: buildResultStatus(turnState),
         turnStatus: turnState.finalTurn?.status ?? null,
         threadId,
         turnId: turnState.turnId,
-        finalMessage: turnState.lastAgentMessage,
-        reasoningSummary: turnState.reasoningSummary,
+        ...(unarchivedForResume ? { threadArchived: false, threadArchiveObservedAt: archiveObservedAt } : {}),
+        finalMessage: safeFinalMessage,
+        reasoningSummary: safeReasoningSummary,
         turn: turnState.finalTurn,
-        error: turnState.error ?? turnState.finalTurn?.error ?? null,
-        stderr: cleanCodexStderr(client.stderr),
+        error: safeTurnError,
+        stderr: safeStderr,
         fileChanges: turnState.fileChanges,
         touchedFiles: collectTouchedFiles(turnState.fileChanges),
         commandExecutions: turnState.commandExecutions
+      };
+
+      let turnCompletionAccepted = true;
+      try {
+        const accepted = options.onTurnCompleted?.(preFinalResult);
+        if (accepted === false) {
+          turnCompletionAccepted = false;
+        }
+      } catch {
+        // Never allow post-turn bookkeeping errors to trigger a transport retry of a completed turn.
+      }
+
+      const skipFinalization =
+        !effectivePersist ||
+        !turnCompletionAccepted ||
+        turnState.finalTurn?.status === "interrupted" ||
+        Boolean(options.signal?.aborted);
+      const finalization = skipFinalization
+        ? { markedRead: false, threadArchived: undefined, archiveSkipped: false, archiveObservedAt: null }
+        : await finalizeDurableThread(client, threadId, options.threadMode ?? null, {
+            turnId: turnState.turnId,
+            inferred: Boolean(turnState.inferred),
+            turnStatus: turnState.finalTurn?.status ?? null
+          });
+
+      let resolvedThreadArchived;
+      let resolvedArchiveObservedAt = null;
+      if (finalization.archiveObservedAt) {
+        resolvedThreadArchived = finalization.threadArchived;
+        resolvedArchiveObservedAt = finalization.archiveObservedAt;
+      } else if (finalization.archiveSkipped) {
+        if (unarchivedForResume || !options.resumeThreadId) {
+          resolvedThreadArchived = false;
+          resolvedArchiveObservedAt = archiveObservedAt;
+        }
+      } else if (effectivePersist && (!options.resumeThreadId || unarchivedForResume)) {
+        resolvedThreadArchived = false;
+        resolvedArchiveObservedAt = archiveObservedAt;
+      }
+
+      return {
+        ...preFinalResult,
+        threadArchived: resolvedThreadArchived,
+        ...(resolvedArchiveObservedAt ? { threadArchiveObservedAt: resolvedArchiveObservedAt } : {}),
+        markedRead: finalization.markedRead
       };
     },
     { signal: options.signal ?? null }
@@ -1244,18 +1724,36 @@ export async function findLatestTaskThread(cwd) {
   }
 
   return withAppServer(cwd, async (client) => {
-    const response = await client.request("thread/list", {
+    const activeResponse = await client.request("thread/list", {
       cwd,
       limit: 20,
       sortKey: "updated_at",
       sourceKinds: ["appServer"],
       searchTerm: TASK_THREAD_PREFIX
     });
+    let archivedThreads = [];
+    try {
+      const archivedResponse = await client.request("thread/list", {
+        cwd,
+        limit: 20,
+        sortKey: "updated_at",
+        sourceKinds: ["appServer"],
+        archived: true,
+        searchTerm: TASK_THREAD_PREFIX
+      });
+      archivedThreads = Array.isArray(archivedResponse?.data) ? archivedResponse.data : [];
+    } catch (error) {
+      if (!isUnsupportedArchivedFilterError(error)) {
+        throw error;
+      }
+      archivedThreads = [];
+    }
 
-    return (
-      response.data.find((thread) => typeof thread.name === "string" && thread.name.startsWith(TASK_THREAD_PREFIX)) ??
-      null
-    );
+    const candidates = [...(activeResponse?.data ?? []), ...archivedThreads]
+      .filter((thread) => typeof thread.name === "string" && thread.name.startsWith(TASK_THREAD_PREFIX))
+      .sort((left, right) => (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0));
+
+    return candidates[0] ?? null;
   });
 }
 

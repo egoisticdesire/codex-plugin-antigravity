@@ -98,6 +98,16 @@ You can also symlink `./plugins/codex` into `~/.gemini/config/plugins/codex` and
 /codex-cancel
 ```
 
+### Task Thread Mode
+
+Use `/codex-setup --thread-mode <mode>` to set the default for all workspaces, or `/codex-rescue --thread-mode <mode>` to override it for one run. The modes are `mark-read` (default), `unread`, `archive`, and `ephemeral`. Archived tasks can be resumed through the plugin. Ephemeral tasks cannot be resumed.
+
+```text
+/codex-setup --thread-mode mark-read
+/codex-setup --thread-mode archive
+/codex-rescue --thread-mode ephemeral check this stack trace
+```
+
 ### Stop-Time Review Gate (Optional)
 
 ```text

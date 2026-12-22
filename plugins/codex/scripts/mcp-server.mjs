@@ -22,7 +22,8 @@ import {
   resolveCommandCwd,
   runReview,
   runSetup,
-  runTask
+  runTask,
+  THREAD_MODES
 } from "./lib/companion-service.mjs";
 import { terminateProcessTree } from "./lib/process.mjs";
 import { listJobs } from "./lib/state.mjs";
@@ -43,13 +44,14 @@ const JSONRPC_INVALID_PARAMS = -32602;
 const JSONRPC_INTERNAL_ERROR = -32603;
 
 const REASONING_EFFORT_ENUM = [...REASONING_EFFORT_LEVELS];
+const THREAD_MODE_ENUM = [...THREAD_MODES];
 const REVIEW_SCOPE_ENUM = ["auto", "working-tree", "branch"];
 
 const TOOL_DEFINITIONS = [
   {
     name: "codex_setup",
     description:
-      "Check whether the local Codex CLI and authentication are ready, and optionally enable or disable the stop-time review gate.",
+      "Check whether the local Codex CLI and authentication are ready, configure the default task thread mode, or toggle the stop-time review gate.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -65,6 +67,12 @@ const TOOL_DEFINITIONS = [
         disableReviewGate: {
           type: "boolean",
           description: "Disable the stop-time Codex review gate for this workspace."
+        },
+        threadMode: {
+          type: "string",
+          enum: THREAD_MODE_ENUM,
+          description:
+            "Set the default task thread mode for all workspaces. Use `mark-read` to mark saved threads read after the turn, `unread` to leave read state to Codex, `archive` to archive saved threads after the turn, or `ephemeral` to skip saving the thread. The initial default is `mark-read`."
         }
       }
     }
@@ -177,6 +185,12 @@ const TOOL_DEFINITIONS = [
           type: "string",
           enum: REASONING_EFFORT_ENUM,
           description: "Optional reasoning effort level."
+        },
+        threadMode: {
+          type: "string",
+          enum: THREAD_MODE_ENUM,
+          description:
+            "Override the default thread mode for this run. Use `mark-read`, `unread`, `archive`, or `ephemeral`. An ephemeral run starts a new thread that cannot be resumed."
         },
         threadId: {
           type: "string",
@@ -379,11 +393,21 @@ function validateToolArguments(tool, rawArgs) {
 /** Appends compact thread and modified-file metadata to the codex_task response text. */
 function formatTaskToolText(result) {
   const baseText = result.rendered.trimEnd();
-  if (!result.threadId) {
-    return result.rendered;
-  }
+  const isEphemeral = result.threadMode === "ephemeral";
+  const archiveState = result.threadArchived ?? result.payload?.threadArchived;
+  const footer = [];
 
-  const footer = [`Codex session ID: ${result.threadId}`];
+  if (result.threadId && !isEphemeral) {
+    footer.push(`Codex session ID: ${result.threadId}`);
+    if (result.resumable !== false && archiveState === true) {
+      footer.push(`Resume with the plugin: /codex-rescue --thread-id ${result.threadId}`);
+      footer.push(`Unarchive in Codex before running: codex resume ${result.threadId}`);
+    } else if (result.resumable !== false && archiveState === "unknown") {
+      footer.push("Archive status: unknown (archive request did not confirm completion)");
+      footer.push(`Resume with the plugin: /codex-rescue --thread-id ${result.threadId}`);
+      footer.push(`If archived in Codex, unarchive it before running: codex resume ${result.threadId}`);
+    }
+  }
   if (result.jobId) {
     footer.push(`Job ID: ${result.jobId}`);
   }
@@ -391,6 +415,9 @@ function formatTaskToolText(result) {
     footer.push(`Touched files: ${result.touchedFiles.join(", ")}`);
   }
 
+  if (footer.length === 0) {
+    return result.rendered;
+  }
   return `${baseText}\n\n---\n${footer.join("\n")}\n`;
 }
 
@@ -492,7 +519,8 @@ function startServer() {
           const result = await runSetup({
             cwd: args.cwd,
             enableReviewGate: Boolean(args.enableReviewGate),
-            disableReviewGate: Boolean(args.disableReviewGate)
+            disableReviewGate: Boolean(args.disableReviewGate),
+            threadMode: args.threadMode ?? null
           });
           return {
             content: [{ type: "text", text: result.rendered }],
@@ -548,6 +576,7 @@ function startServer() {
             write: Boolean(args.write),
             model: args.model ?? null,
             effort: args.effort ?? null,
+            threadMode: args.threadMode ?? null,
             threadId: args.threadId ?? null,
             resumeLast: Boolean(args.resumeLast),
             fresh: Boolean(args.fresh),
@@ -555,6 +584,7 @@ function startServer() {
             inProcess: !args.background,
             signal: cancellationState?.controller.signal ?? null,
             sessionId: args.sessionId ?? null,
+            errorSurface: "mcp",
             onProgress: forwardProgress,
             logProgressToStderr: false
           });

@@ -2,7 +2,7 @@
 import fs from "node:fs";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
+import { getConfig, listJobs, loadState, readJobFile, resolveJobFile, resolveStateFile, withStateLock } from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -314,7 +314,37 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
     return { workspaceRoot, job: selected };
   }
 
-  const sessionScopedActiveJobs = filterJobsForCurrentSession(activeJobs, options);
+  let sessionScopedActiveJobs = filterJobsForCurrentSession(activeJobs, options).filter(
+    (job) => !job.turnCompletedAt
+  );
+  if (activeJobs.length > 0 && fs.existsSync(resolveStateFile(workspaceRoot))) {
+    sessionScopedActiveJobs = withStateLock(workspaceRoot, () => {
+      const lockedActiveJobs = sortJobsNewestFirst(loadState(workspaceRoot).jobs).filter(
+        (job) => job.status === "queued" || job.status === "running"
+      );
+      return filterJobsForCurrentSession(lockedActiveJobs, options).filter((job) => {
+        if (job.turnCompletedAt) {
+          return false;
+        }
+        try {
+          const jobFile = resolveJobFile(workspaceRoot, job.id);
+          if (!fs.existsSync(jobFile)) {
+            return true;
+          }
+          const stored = readJobFile(jobFile);
+          if (
+            stored?.turnCompletedAt ||
+            (stored?.status && stored.status !== "queued" && stored.status !== "running")
+          ) {
+            return false;
+          }
+        } catch {
+          // Ignore unreadable job files during implicit selection.
+        }
+        return true;
+      });
+    });
+  }
 
   if (sessionScopedActiveJobs.length === 1) {
     return { workspaceRoot, job: sessionScopedActiveJobs[0] };

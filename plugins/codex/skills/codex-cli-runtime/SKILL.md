@@ -22,6 +22,7 @@ Execution rules:
 - That prompt drafting is the only host-side work allowed. Do not inspect the repo, solve the task yourself, or add independent analysis outside the forwarded prompt text.
 - Leave `effort` unset unless the user explicitly requests a specific effort.
 - Leave `model` unset by default. Add `model` only when the user explicitly asks for one.
+- Leave `threadMode` unset unless explicitly requested.
 - Map `spark` to `gpt-5.3-codex-spark`.
 - Default to a write-capable Codex run (`write: true`) unless `--read-only` is passed or the user explicitly asks for read-only behavior, review, consultation, audit, diagnosis, or research without edits (`write: false`).
 
@@ -30,6 +31,7 @@ Argument selection & blocking protocol:
 - Forward `sessionId` when `sessionId: <id>` is provided and strip it from `prompt`.
 - Map `--write` to `write: true` and `--read-only` to `write: false`, and strip both flags from `prompt`.
 - Map `--model` (normalizing `spark` to `gpt-5.3-codex-spark`) and `--effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`) to their structured MCP arguments; strip them from `prompt`.
+- Map `--thread-mode <mode>` (`mark-read`, `unread`, `archive`, `ephemeral`) to `threadMode` for `codex_task`. Strip the flag and its value from `prompt`. For `ephemeral`, skip implicit `resumeLast` and reject explicit resume flags.
 - Map `--thread-id <id>` to `threadId`, `--resume` / `--resume-last` to `resumeLast: true`, and `--fresh` to `fresh: true`; strip all routing flags from `prompt`.
 - Strip `--background` and `--wait` from `prompt`.
 - If `--background` is requested, launch `codex_task` with `background: true` and return the launch output verbatim.
