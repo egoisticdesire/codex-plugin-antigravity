@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Added global and per-run task `threadMode` (`mark-read`, `unread`, `archive`, and `ephemeral`) across CLI (`--thread-mode`), MCP (`codex_setup` / `codex_task`), skills, and agent instructions, defaulting to `mark-read` via shared global config (`${PLUGIN_DATA}/state/config.json`).
+- Enabled `experimentalApi` support with `BROKER_PROTOCOL_VERSION = 2` compatibility checks so upgraded clients safely mark settled turns read (`thread/readState/update`), auto-unarchive/re-archive durable threads, and avoid reusing legacy pre-upgrade brokers.
+- Hardened ephemeral thread redaction across public JSON, progress, logs, and diagnostics, plus finalization cancellation guards, workspace-wide archive metadata sync, and terminal job persistence recovery.
+
 ## 1.2.0
 
 - Added `max`, `ultra`, and `persistent` as opt-in Codex reasoning effort levels. Availability varies by model.
