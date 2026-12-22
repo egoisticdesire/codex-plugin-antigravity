@@ -17,7 +17,8 @@ import {
   runReviewWorker,
   runSetup,
   runTask,
-  runTaskWorker
+  runTaskWorker,
+  THREAD_MODES
 } from "./lib/companion-service.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 
@@ -26,10 +27,10 @@ function printUsage() {
   console.log(
     [
       "Usage:",
-      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
+      `  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--thread-mode <${THREAD_MODES.join("|")}>] [--json]`,
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>] [focus text]",
-      `  node scripts/codex-companion.mjs task [--wait|--background] [--write] [--prompt-file <path>] [--thread-id <id>|--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <${REASONING_EFFORT_LEVELS.join("|")}>] [prompt]`,
+      `  node scripts/codex-companion.mjs task [--wait|--background] [--write] [--prompt-file <path>] [--thread-id <id>|--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <${REASONING_EFFORT_LEVELS.join("|")}>] [--thread-mode <${THREAD_MODES.join("|")}>] [prompt]`,
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--wait] [--timeout-ms <ms>] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
@@ -89,14 +90,15 @@ function readTaskPrompt(cwd, options, positionals) {
 /** Handles the `setup` subcommand. */
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
+    valueOptions: ["cwd", "thread-mode"],
     booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
   });
 
   const result = await runSetup({
     cwd: options.cwd,
     enableReviewGate: Boolean(options["enable-review-gate"]),
-    disableReviewGate: Boolean(options["disable-review-gate"])
+    disableReviewGate: Boolean(options["disable-review-gate"]),
+    threadMode: Object.prototype.hasOwnProperty.call(options, "thread-mode") ? options["thread-mode"] : null
   });
   outputCommandResult(result.payload, result.rendered, options.json);
 }
@@ -133,7 +135,7 @@ async function handleReviewCommand(argv, reviewName, signal) {
 /** Handles the `task` subcommand. */
 async function handleTask(argv, signal) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file", "thread-id"],
+    valueOptions: ["model", "effort", "thread-mode", "cwd", "prompt-file", "thread-id"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "wait", "non-resumable"],
     aliasMap: {
       m: "model"
@@ -149,7 +151,8 @@ async function handleTask(argv, signal) {
     write: Boolean(options.write),
     model: options.model,
     effort: options.effort,
-    threadId: options["thread-id"] ?? null,
+    threadMode: Object.prototype.hasOwnProperty.call(options, "thread-mode") ? options["thread-mode"] : null,
+    threadId: Object.prototype.hasOwnProperty.call(options, "thread-id") ? options["thread-id"] : null,
     resumeLast: Boolean(options["resume-last"] || options.resume),
     fresh: Boolean(options.fresh),
     background: Boolean(options.background),

@@ -10,15 +10,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir } from "./helpers.mjs";
 import {
+  getGlobalConfig,
   readJobFile,
   releaseLockFile,
   renameFileWithWindowsRetry,
+  resolveGlobalConfigFile,
   resolveJobFile,
   resolveJobLogFile,
   resolveJobsDir,
   resolveStateDir,
   resolveStateFile,
   saveState,
+  setGlobalConfig,
   tryAcquireLockOnce,
   writeJobFile
 } from "../plugins/codex/scripts/lib/state.mjs";
@@ -424,4 +427,30 @@ test("resolveStateDir normalizes symlink basenames via canonical workspace path"
   }
 
   assert.equal(resolveStateDir(symlinkWorkspace), resolveStateDir(realWorkspace));
+});
+
+test("global config defaults to mark-read, persists atomically, and recovers from corrupt JSON", () => {
+  const pluginDataDir = makeTempDir();
+  const env = { CODEX_PLUGIN_DATA: pluginDataDir };
+
+  assert.equal(getGlobalConfig(env).threadMode, "mark-read");
+  const configFile = resolveGlobalConfigFile(env);
+  assert.equal(configFile, path.join(pluginDataDir, "state", "config.json"));
+
+  const updated = setGlobalConfig("threadMode", "archive", env);
+  assert.equal(updated.threadMode, "archive");
+  assert.equal(getGlobalConfig(env).threadMode, "archive");
+
+  fs.writeFileSync(configFile, "{corrupt json", "utf8");
+  assert.equal(getGlobalConfig(env).threadMode, "mark-read");
+
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    setGlobalConfig("threadMode", "ephemeral", env);
+    fs.chmodSync(configFile, 0o000);
+    try {
+      assert.throws(() => getGlobalConfig(env), /EACCES|EPERM/);
+    } finally {
+      fs.chmodSync(configFile, 0o600);
+    }
+  }
 });

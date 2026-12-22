@@ -15,6 +15,7 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import {
+  BROKER_PROTOCOL_VERSION,
   clearBrokerSessionIfMatchingLocked,
   ensureBrokerSession,
   loadBrokerSession
@@ -26,6 +27,7 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
 
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
+const INCOMPATIBLE_BROKER_ERROR_CODE = "EBROKER_INCOMPATIBLE";
 const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
 const DEFAULT_INITIALIZE_TIMEOUT_MS = 10000;
 const BROKER_CLOSE_DESTROY_TIMEOUT_MS = 250;
@@ -40,7 +42,7 @@ const DEFAULT_CLIENT_INFO = {
 
 /** @type {InitializeCapabilities} */
 const DEFAULT_CAPABILITIES = {
-  experimentalApi: false,
+  experimentalApi: true,
   requestAttestation: false,
   optOutNotificationMethods: [
     "item/agentMessage/delta",
@@ -484,17 +486,32 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
       });
     });
 
-    await this.request(
+    const requestedCapabilities = this.options.capabilities ?? DEFAULT_CAPABILITIES;
+    const initResult = await this.request(
       "initialize",
       {
         clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+        capabilities: requestedCapabilities
       },
       {
         timeoutMs: this.options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS,
         signal
       }
     );
+    const requestedExperimentalApi = Boolean(requestedCapabilities?.experimentalApi);
+    const brokerProtocolVersion =
+      initResult && "brokerProtocolVersion" in initResult ? initResult.brokerProtocolVersion : undefined;
+    const brokerCapabilities =
+      initResult && "capabilities" in initResult ? initResult.capabilities : undefined;
+    const brokerSupportsExperimentalApi =
+      brokerProtocolVersion === BROKER_PROTOCOL_VERSION || brokerCapabilities?.experimentalApi === true;
+    if (requestedExperimentalApi && !brokerSupportsExperimentalApi && this.options.allowDirectFallback !== false) {
+      const incompatibleError = createProtocolError(
+        "Shared Codex broker does not advertise required experimentalApi support."
+      );
+      incompatibleError.code = INCOMPATIBLE_BROKER_ERROR_CODE;
+      throw incompatibleError;
+    }
     this.notify("initialized", {});
   }
 
@@ -583,10 +600,11 @@ export class CodexAppServerClient {
         const isStaleSocketError =
           code === "ENOENT" || code === "ECONNREFUSED" || code === "EPIPE" || code === "ECONNRESET";
         const isPermissionError = code === "EPERM" || code === "EACCES";
+        const isIncompatibleBroker = code === INCOMPATIBLE_BROKER_ERROR_CODE;
         if (isStaleSocketError && (loadedFromSession || !pinnedEnvEndpoint)) {
           await clearBrokerSessionIfMatchingLocked(cwd, brokerEndpoint).catch(() => {});
         }
-        if (options.allowDirectFallback !== false && (isPermissionError || isStaleSocketError)) {
+        if (options.allowDirectFallback !== false && (isPermissionError || isStaleSocketError || isIncompatibleBroker)) {
           const directClient = new SpawnedCodexAppServerClient(cwd, options);
           try {
             await directClient.initialize();

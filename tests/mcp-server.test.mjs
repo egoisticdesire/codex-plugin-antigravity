@@ -14,6 +14,11 @@ import { listJobs, saveState, writeJobFile } from "../plugins/codex/scripts/lib/
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MCP_SERVER = path.join(ROOT, "plugins", "codex", "scripts", "mcp-server.mjs");
 
+// Isolate global plugin state (including threadMode config) from the user's host environment.
+delete process.env.PLUGIN_DATA;
+delete process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+process.env.CODEX_PLUGIN_DATA = makeTempDir();
+
 /** Starts the MCP server over stdio and returns a JSON-RPC client for tests. */
 function startMcpHarness(env, cwd = ROOT) {
   const child = spawn(process.execPath, [MCP_SERVER], {
@@ -153,6 +158,13 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
       "codex_cancel"
     ]
   );
+  const codexSetupTool = listed.result.tools.find((tool) => tool.name === "codex_setup");
+  assert.deepEqual(codexSetupTool.inputSchema.properties.threadMode.enum, [
+    "mark-read",
+    "unread",
+    "archive",
+    "ephemeral"
+  ]);
   const codexTaskTool = listed.result.tools.find((tool) => tool.name === "codex_task");
   assert.deepEqual(codexTaskTool.inputSchema.properties.effort.enum, [
     "none",
@@ -164,6 +176,12 @@ test("mcp-server exposes all 8 tools, handles errors safely, and shuts down brok
     "max",
     "ultra",
     "persistent"
+  ]);
+  assert.deepEqual(codexTaskTool.inputSchema.properties.threadMode.enum, [
+    "mark-read",
+    "unread",
+    "archive",
+    "ephemeral"
   ]);
 
   // Verify codex_setup.
@@ -631,6 +649,87 @@ test("MCP server rejects scalar params, batched initialize, and incomplete initi
   assert.equal(harness.rawBatches.length, batchesBefore + 1);
   assert.equal(harness.rawBatches[batchesBefore][0]?.id, 975);
   assert.equal(harness.rawBatches[batchesBefore][0]?.error?.code, -32600);
+
+  const closeExit = await harness.close();
+  assert.equal(closeExit.code, 0, harness.getStderr());
+});
+
+test("MCP server supports global threadMode setup, per-run overrides, footers, and ephemeral resume conflicts", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "review-ok");
+  initGitRepo(repo);
+
+  const env = buildEnv(binDir);
+  delete env.PLUGIN_DATA;
+  env.CODEX_PLUGIN_DATA = pluginDataDir;
+
+  const harness = startMcpHarness(env, repo);
+  t.after(async () => {
+    if (harness.child.exitCode === null) {
+      harness.child.kill("SIGTERM");
+    }
+  });
+
+  await harness.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" }
+  });
+  harness.notify("notifications/initialized", {});
+
+  const setupRes = await harness.request("tools/call", {
+    name: "codex_setup",
+    arguments: { cwd: repo, threadMode: "archive" }
+  });
+  assert.equal(setupRes.result.isError, false);
+  assert.match(setupRes.result.content[0].text, /- default thread mode: archive/);
+  assert.match(setupRes.result.content[0].text, /Set the default thread mode to archive for all workspaces\./);
+
+  const archivedTask = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "archive this task", sessionId: "mcp-mode-sess" }
+  });
+  assert.equal(archivedTask.result.isError, false);
+  const archivedText = archivedTask.result.content[0].text;
+  const archivedThreadId = archivedText.match(/Codex session ID: (\S+)/)?.[1];
+  assert.ok(archivedThreadId);
+  assert.match(archivedText, new RegExp(`Resume with the plugin: /codex-rescue --thread-id ${archivedThreadId}`));
+  assert.match(archivedText, new RegExp(`Unarchive in Codex before running: codex resume ${archivedThreadId}`));
+
+  const ephemeralTask = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "skip history", threadMode: "ephemeral", sessionId: "mcp-mode-sess" }
+  });
+  assert.equal(ephemeralTask.result.isError, false);
+  const ephemeralText = ephemeralTask.result.content[0].text;
+  assert.doesNotMatch(ephemeralText, /Codex session ID:/);
+  assert.match(ephemeralText, /Job ID: task-/);
+
+  const conflictResumeLast = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "bad", resumeLast: true, threadMode: "ephemeral", sessionId: "mcp-mode-sess" }
+  });
+  assert.equal(conflictResumeLast.result.isError, true);
+  assert.match(
+    conflictResumeLast.result.content[0].text,
+    /Cannot use threadMode "ephemeral" with resumeLast or threadId\. Choose mark-read, unread, or archive to resume a thread\./
+  );
+
+  const conflictThreadId = await harness.request("tools/call", {
+    name: "codex_task",
+    arguments: { cwd: repo, prompt: "bad", threadId: archivedThreadId, threadMode: "ephemeral", sessionId: "mcp-mode-sess" }
+  });
+  assert.equal(conflictThreadId.result.isError, true);
+  assert.match(
+    conflictThreadId.result.content[0].text,
+    /Cannot use threadMode "ephemeral" with resumeLast or threadId\./
+  );
+
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(fakeState.archivedThreads.includes(archivedThreadId), true);
 
   const closeExit = await harness.close();
   assert.equal(closeExit.code, 0, harness.getStderr());

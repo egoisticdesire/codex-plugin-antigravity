@@ -28,10 +28,11 @@ Forwarding rules:
   - `--write` -> `write: true`; `--read-only` -> `write: false`. If neither flag is present, default to `write: true` unless the caller or user explicitly asks for read-only behavior, consultation, audit, code review, diagnosis, or research without workspace edits (in which case pass `write: false`).
   - `--model <name>` -> `model` (map `spark` to `"gpt-5.3-codex-spark"`). Leave `model` unset when not requested.
   - `--effort <level>` -> `effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). Leave `effort` unset when not requested.
+  - `--thread-mode <mode>` -> `threadMode` (`mark-read`, `unread`, `archive`, `ephemeral`). Leave `threadMode` unset when not requested. For `ephemeral`, skip implicit resume and report any conflict with explicit resume flags.
   - `--thread-id <id>` -> `threadId`.
   - `--resume` or `--resume-last` -> `resumeLast: true`.
   - `--fresh` -> `fresh: true`.
-  - If continuing prior Codex work without `--fresh` or `--thread-id` (for example "continue", "keep going", "apply the top fix", or "dig deeper"), pass `resumeLast: true`.
+  - If continuing prior Codex work without `--fresh`, `--thread-id`, or `--thread-mode ephemeral` (for example "continue", "keep going", "apply the top fix", or "dig deeper"), pass `resumeLast: true`.
 - Execution & polling protocol:
   - If `--background` is requested (or omitted for an explicitly backgrounded handoff), call `codex_task` once with `background: true` (omitting unset optional keys) and return the launch output verbatim.
   - Antigravity limits each MCP call to 3 minutes. For `--wait` and runs that block by default, call `codex_task` with `background: true`. Poll `codex_status` with `{ cwd, jobId, sessionId, wait: true, timeoutMs: 120000 }` up to 8 times (up to 16 minutes of polling). When the job reaches `completed`, `failed`, or `cancelled`, call `codex_result` with `{ cwd, jobId, sessionId }` and return its output verbatim (preserving `Codex session ID`, `Job ID`, and `Touched files` lines if returned).

@@ -46,10 +46,12 @@ import {
 import {
   generateJobId,
   getConfig,
+  getGlobalConfig,
   listJobs,
   readJobFile,
   resolveJobFile,
   setConfig,
+  setGlobalConfig,
   updateState,
   upsertJob,
   writeJobFile
@@ -78,6 +80,7 @@ const SUMMARY_TEXT_LIMIT = 96;
 const CRASHED_WORKER_MESSAGE = "Background worker exited unexpectedly before recording a final result.";
 const DEAD_LAUNCHER_MESSAGE = "Background job launcher exited before starting the worker.";
 const activeInProcessAborts = new Map();
+const activeInProcessJobs = new Set();
 
 /** Checks whether a recorded process PID is alive and matches its captured POSIX start time. */
 export function isTrackedProcessStillSame(pid, expectedStartTime) {
@@ -132,11 +135,11 @@ function createLinkedAbortController(callerSignal = null) {
   };
 }
 
-/** Reconciles queued or running jobs whose backing OS worker, launcher, or owner process is no longer alive. */
+/** Reconciles queued or running jobs whose backing process died, whose stored file is already terminal, or whose in-process finalizer exited. */
 export function reconcileStaleJobs(workspaceRoot) {
   const jobs = listJobs(workspaceRoot);
-  const hasPotentiallyStale = jobs.some((job) => getStaleJobFailureMessage(job) !== null);
-  if (!hasPotentiallyStale) {
+  const hasActiveCandidate = jobs.some((job) => job.status === "queued" || job.status === "running");
+  if (!hasActiveCandidate) {
     return [];
   }
 
@@ -145,44 +148,127 @@ export function reconcileStaleJobs(workspaceRoot) {
   updateState(workspaceRoot, (state) => {
     for (let index = 0; index < state.jobs.length; index += 1) {
       const entry = state.jobs[index];
-      const staleErrorMessage = getStaleJobFailureMessage(entry);
-      if (!staleErrorMessage) {
+      if (entry.status !== "queued" && entry.status !== "running") {
         continue;
       }
 
+      let stored = null;
+      try {
+        const jobFile = resolveJobFile(workspaceRoot, entry.id);
+        if (fs.existsSync(jobFile)) {
+          stored = readJobFile(jobFile);
+        }
+      } catch {
+        // Ignore corrupt or missing per-job file during reconciliation.
+      }
+
+      const isStoredTerminal =
+        stored && (stored.status === "completed" || stored.status === "failed" || stored.status === "cancelled");
+      const staleErrorMessage = getStaleJobFailureMessage(entry);
+      const isAbandonedInProcessFinalizer =
+        entry.executionMode === "in-process" &&
+        entry.ownerPid === process.pid &&
+        !activeInProcessJobs.has(entry.id) &&
+        Boolean(entry.turnCompletedAt || stored?.turnCompletedAt);
+
+      if (!staleErrorMessage && !isStoredTerminal && !isAbandonedInProcessFinalizer) {
+        continue;
+      }
+
+      const effectiveStaleError = staleErrorMessage ?? CRASHED_WORKER_MESSAGE;
       reconciledIds.push(entry.id);
+
+      const hasFinalizingSnapshot =
+        !isStoredTerminal &&
+        Boolean(entry.turnCompletedAt || stored?.turnCompletedAt) &&
+        stored &&
+        (typeof stored.finalizingExitStatus === "number" || typeof stored.rendered === "string" || stored.result);
+      const reconciledStatus = isStoredTerminal
+        ? stored.status
+        : hasFinalizingSnapshot
+          ? stored.finalizingExitStatus === 0
+            ? "completed"
+            : "failed"
+          : "failed";
+      const reconciledPhase = isStoredTerminal
+        ? (stored.phase ?? (stored.status === "completed" ? "done" : stored.status))
+        : reconciledStatus === "completed"
+          ? "done"
+          : "failed";
+      const reconciledCompletedAt = isStoredTerminal
+        ? (stored.completedAt ?? stored.cancelledAt ?? completedAt)
+        : hasFinalizingSnapshot
+          ? (entry.turnCompletedAt ?? stored.turnCompletedAt ?? completedAt)
+          : completedAt;
+      const reconciledErrorMessage = isStoredTerminal
+        ? stored.errorMessage
+        : hasFinalizingSnapshot
+          ? (reconciledStatus === "failed" ? (stored.errorMessage ?? effectiveStaleError) : undefined)
+          : effectiveStaleError;
+
+      const reconciledThreadArchived = isStoredTerminal
+        ? stored.threadArchived
+        : hasFinalizingSnapshot
+          ? stored.threadArchived !== undefined
+            ? stored.threadArchived
+            : (stored.threadMode ?? entry.threadMode) === "archive"
+              ? "unknown"
+              : entry.threadArchived
+          : (stored?.threadArchived ?? entry.threadArchived);
+      const reconciledArchiveObservedAt = isStoredTerminal
+        ? stored.threadArchiveObservedAt
+        : (stored?.threadArchiveObservedAt ?? entry.threadArchiveObservedAt);
+
+      const baseEntry =
+        isStoredTerminal && !Object.prototype.hasOwnProperty.call(stored, "threadArchived")
+          ? (() => {
+              const { threadArchived: _a, threadArchiveObservedAt: _t, ...rest } = entry;
+              return rest;
+            })()
+          : entry;
+
       state.jobs[index] = {
-        ...entry,
-        status: "failed",
-        phase: "failed",
+        ...baseEntry,
+        status: reconciledStatus,
+        phase: reconciledPhase,
+        ...((isStoredTerminal || hasFinalizingSnapshot) && stored.summary ? { summary: stored.summary } : {}),
+        ...(isStoredTerminal && stored.threadId !== undefined ? { threadId: stored.threadId } : {}),
+        ...(isStoredTerminal && stored.turnId !== undefined ? { turnId: stored.turnId } : {}),
+        ...(isStoredTerminal && stored.threadMode ? { threadMode: stored.threadMode } : {}),
+        ...(isStoredTerminal && stored.resumable === false ? { resumable: false } : {}),
+        ...(reconciledThreadArchived !== undefined ? { threadArchived: reconciledThreadArchived } : {}),
+        ...(reconciledArchiveObservedAt ? { threadArchiveObservedAt: reconciledArchiveObservedAt } : {}),
+        ...((isStoredTerminal || hasFinalizingSnapshot) && stored.threadMode === "ephemeral" ? { threadId: null } : {}),
         pid: null,
         pidStartTime: null,
         launcherPid: null,
         launcherPidStartTime: null,
-        completedAt,
-        errorMessage: staleErrorMessage
+        completedAt: reconciledCompletedAt,
+        ...(reconciledErrorMessage ? { errorMessage: reconciledErrorMessage } : {})
       };
 
-      try {
-        const jobFile = resolveJobFile(workspaceRoot, entry.id);
-        if (fs.existsSync(jobFile)) {
-          const stored = readJobFile(jobFile);
-          if (stored.status === "queued" || stored.status === "running") {
-            writeJobFile(workspaceRoot, entry.id, {
-              ...stored,
-              status: "failed",
-              phase: "failed",
-              pid: null,
-              pidStartTime: null,
-              launcherPid: null,
-              launcherPidStartTime: null,
-              completedAt,
-              errorMessage: staleErrorMessage
-            });
-          }
+      if (stored && (stored.status === "queued" || stored.status === "running")) {
+        try {
+          writeJobFile(workspaceRoot, entry.id, {
+            ...stored,
+            status: reconciledStatus,
+            phase: reconciledPhase,
+            ...(reconciledThreadArchived !== undefined ? { threadArchived: reconciledThreadArchived } : {}),
+            ...(reconciledArchiveObservedAt ? { threadArchiveObservedAt: reconciledArchiveObservedAt } : {}),
+            ...(reconciledThreadArchived !== undefined && stored.result && typeof stored.result === "object"
+              ? { result: { ...stored.result, threadArchived: reconciledThreadArchived } }
+              : {}),
+            ...(hasFinalizingSnapshot && stored.threadMode === "ephemeral" ? { threadId: null } : {}),
+            pid: null,
+            pidStartTime: null,
+            launcherPid: null,
+            launcherPidStartTime: null,
+            completedAt: reconciledCompletedAt,
+            ...(reconciledErrorMessage ? { errorMessage: reconciledErrorMessage } : {})
+          });
+        } catch {
+          // Ignore write failures during reconciliation.
         }
-      } catch {
-        // Ignore corrupt or missing per-job file during reconciliation.
       }
     }
   });
@@ -202,6 +288,9 @@ export const REASONING_EFFORT_LEVELS = Object.freeze([
   "persistent"
 ]);
 export const VALID_REASONING_EFFORTS = new Set(REASONING_EFFORT_LEVELS);
+export const DEFAULT_THREAD_MODE = "mark-read";
+export const THREAD_MODES = Object.freeze(["mark-read", "unread", "archive", "ephemeral"]);
+export const VALID_THREAD_MODES = new Set(THREAD_MODES);
 export const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
 export const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous agent turn.";
 
@@ -232,6 +321,34 @@ export function normalizeReasoningEffort(effort) {
     );
   }
   return normalized;
+}
+
+/** Validates and normalizes the requested Codex task thread mode. */
+export function normalizeThreadMode(mode, { rejectBlank = false } = {}) {
+  if (mode == null) {
+    return null;
+  }
+  const normalized = String(mode).trim().toLowerCase();
+  if (!normalized) {
+    if (rejectBlank) {
+      throw new Error(
+        `Invalid thread mode "${mode}". Choose mark-read, unread, archive, or ephemeral.`
+      );
+    }
+    return null;
+  }
+  if (!VALID_THREAD_MODES.has(normalized)) {
+    throw new Error(
+      `Invalid thread mode "${mode}". Choose mark-read, unread, archive, or ephemeral.`
+    );
+  }
+  return normalized;
+}
+
+/** Reads the global default thread mode, falling back to mark-read when unset or invalid. */
+export function getDefaultThreadMode(env = process.env) {
+  const stored = getGlobalConfig(env)?.threadMode;
+  return typeof stored === "string" && VALID_THREAD_MODES.has(stored) ? stored : DEFAULT_THREAD_MODE;
 }
 
 /** Resolves a command working directory path relative to the current process. */
@@ -328,6 +445,7 @@ function findLatestResumableTaskJob(jobs) {
       (job) =>
         job.jobClass === "task" &&
         job.resumable !== false &&
+        job.threadMode !== "ephemeral" &&
         job.title !== "Codex Stop Gate Review" &&
         job.threadId &&
         job.status !== "queued" &&
@@ -436,7 +554,8 @@ function createCompanionJob({
   summary,
   write = false,
   sessionId = null,
-  resumable = true
+  resumable = true,
+  threadMode = null
 }) {
   return createJobRecord(
     {
@@ -448,7 +567,8 @@ function createCompanionJob({
       jobClass,
       summary,
       write,
-      ...(resumable === false ? { resumable: false } : {})
+      ...(resumable === false ? { resumable: false } : {}),
+      ...(threadMode ? { threadMode } : {})
     },
     { sessionId }
   );
@@ -700,6 +820,7 @@ async function executeReviewRun(request) {
     prompt,
     model: request.model,
     sandbox: "read-only",
+    persistThread: false,
     outputSchema: readOutputSchema(REVIEW_SCHEMA_PATH),
     signal: request.signal ?? null,
     onProgress: request.onProgress
@@ -781,7 +902,76 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
-  const isResumable = request.resumable !== false;
+  const explicitRequestMode = normalizeThreadMode(request.threadMode);
+  const effectiveThreadMode =
+    explicitRequestMode ??
+    (request.resumable === false
+      ? null
+      : resumeThreadId
+        ? (getDefaultThreadMode() === "ephemeral" ? DEFAULT_THREAD_MODE : getDefaultThreadMode())
+        : getDefaultThreadMode());
+  const isResumable = request.resumable !== false && effectiveThreadMode !== "ephemeral";
+  const isEphemeral = effectiveThreadMode === "ephemeral";
+  const buildExecutionFromTurnResult = (turnResult) => {
+    const rawOutput = typeof turnResult.finalMessage === "string" ? turnResult.finalMessage : "";
+    const rawFailureMessage = turnResult.error?.message ?? turnResult.stderr ?? "";
+    const failureMessage = isEphemeral
+      ? sanitizeTextForThreadId(rawFailureMessage, turnResult.threadId)
+      : rawFailureMessage;
+    const rendered = renderTaskResult(
+      {
+        status: turnResult.status,
+        rawOutput,
+        failureMessage,
+        reasoningSummary: turnResult.reasoningSummary
+      },
+      {
+        status: turnResult.status,
+        title: taskMetadata.title,
+        jobId: request.jobId ?? null,
+        write: Boolean(request.write)
+      }
+    );
+    const threadArchived =
+      turnResult.threadArchived === true ||
+      turnResult.threadArchived === false ||
+      turnResult.threadArchived === "unknown"
+        ? turnResult.threadArchived
+        : undefined;
+    const threadArchiveObservedAt = turnResult.threadArchiveObservedAt ?? null;
+    const publicThreadId = isEphemeral ? null : turnResult.threadId;
+    const payload = {
+      status: turnResult.status,
+      threadId: publicThreadId,
+      ...(effectiveThreadMode ? { threadMode: effectiveThreadMode } : {}),
+      ...(threadArchived === true || threadArchived === "unknown" ? { threadArchived } : {}),
+      rawOutput,
+      ...(failureMessage ? { failureMessage, errorMessage: failureMessage } : {}),
+      touchedFiles: turnResult.touchedFiles,
+      reasoningSummary: turnResult.reasoningSummary
+    };
+
+    return {
+      exitStatus: turnResult.status,
+      turnStatus: turnResult.turnStatus ?? null,
+      threadId: publicThreadId,
+      turnId: turnResult.turnId,
+      threadMode: effectiveThreadMode,
+      ...(threadArchived !== undefined ? { threadArchived } : {}),
+      ...(threadArchiveObservedAt ? { threadArchiveObservedAt } : {}),
+      resumable: isResumable,
+      payload,
+      rendered,
+      summary: firstMeaningfulLine(
+        turnResult.status !== 0 ? failureMessage || rawOutput : rawOutput || failureMessage,
+        `${taskMetadata.title} finished.`
+      ),
+      jobTitle: taskMetadata.title,
+      jobClass: "task",
+      write: Boolean(request.write)
+    };
+  };
+
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
@@ -791,53 +981,22 @@ async function executeTaskRun(request) {
     sandbox: request.write ? "workspace-write" : "read-only",
     signal: request.signal ?? null,
     onProgress: request.onProgress,
+    onTurnCompleted: request.onTurnCompleted
+      ? (turnResult) =>
+          request.onTurnCompleted({
+            ...turnResult,
+            snapshot: buildExecutionFromTurnResult(turnResult)
+          })
+      : null,
     persistThread: isResumable,
+    threadMode: isResumable ? effectiveThreadMode : "ephemeral",
     threadName:
       resumeThreadId || !isResumable
         ? null
         : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
-  const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
-  const failureMessage = result.error?.message ?? result.stderr ?? "";
-  const rendered = renderTaskResult(
-    {
-      status: result.status,
-      rawOutput,
-      failureMessage,
-      reasoningSummary: result.reasoningSummary
-    },
-    {
-      status: result.status,
-      title: taskMetadata.title,
-      jobId: request.jobId ?? null,
-      write: Boolean(request.write)
-    }
-  );
-  const payload = {
-    status: result.status,
-    threadId: result.threadId,
-    rawOutput,
-    ...(failureMessage ? { failureMessage, errorMessage: failureMessage } : {}),
-    touchedFiles: result.touchedFiles,
-    reasoningSummary: result.reasoningSummary
-  };
-
-  return {
-    exitStatus: result.status,
-    turnStatus: result.turnStatus ?? null,
-    threadId: result.threadId,
-    turnId: result.turnId,
-    payload,
-    rendered,
-    summary: firstMeaningfulLine(
-      result.status !== 0 ? failureMessage || rawOutput : rawOutput || failureMessage,
-      `${taskMetadata.title} finished.`
-    ),
-    jobTitle: taskMetadata.title,
-    jobClass: "task",
-    write: Boolean(request.write)
-  };
+  return buildExecutionFromTurnResult(result);
 }
 
 async function buildSetupReport(cwd, actionsTaken = []) {
@@ -870,6 +1029,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     auth: authStatus,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
+    defaultThreadMode: getDefaultThreadMode(),
     actionsTaken,
     nextSteps
   };
@@ -903,26 +1063,44 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   };
 }
 
-/** Checks local Codex CLI/auth readiness and toggles the stop review gate setting. */
+/** Checks local Codex CLI/auth readiness and updates setup configuration. */
 export async function runSetup({
   cwd: rawCwd = null,
   enableReviewGate = false,
-  disableReviewGate = false
+  disableReviewGate = false,
+  threadMode = null
 } = {}) {
   if (enableReviewGate && disableReviewGate) {
     throw new Error("Choose either --enable-review-gate or --disable-review-gate.");
   }
 
+  const normalizedThreadMode = normalizeThreadMode(threadMode, {
+    rejectBlank: threadMode !== null && threadMode !== undefined
+  });
   const cwd = resolveExistingCommandCwd(rawCwd);
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const actionsTaken = [];
 
-  if (enableReviewGate) {
-    setConfig(workspaceRoot, "stopReviewGate", true);
-    actionsTaken.push(`Enabled the stop-time review gate for ${workspaceRoot}.`);
-  } else if (disableReviewGate) {
-    setConfig(workspaceRoot, "stopReviewGate", false);
-    actionsTaken.push(`Disabled the stop-time review gate for ${workspaceRoot}.`);
+  if (normalizedThreadMode) {
+    setGlobalConfig("threadMode", normalizedThreadMode);
+    actionsTaken.push(`Set the default thread mode to ${normalizedThreadMode} for all workspaces.`);
+  }
+
+  try {
+    if (enableReviewGate) {
+      setConfig(workspaceRoot, "stopReviewGate", true);
+      actionsTaken.push(`Enabled the stop-time review gate for ${workspaceRoot}.`);
+    } else if (disableReviewGate) {
+      setConfig(workspaceRoot, "stopReviewGate", false);
+      actionsTaken.push(`Disabled the stop-time review gate for ${workspaceRoot}.`);
+    }
+  } catch (error) {
+    if (actionsTaken.length > 0) {
+      throw new Error(
+        `Failed to update workspace review gate after applying prior changes (${actionsTaken.join(" ")}): ${error?.message ?? error}`
+      );
+    }
+    throw error;
   }
 
   const payload = await buildSetupReport(cwd, actionsTaken);
@@ -991,6 +1169,7 @@ export async function runReview({
   const { logFile, progress } = createTrackedProgress(job, { stderr: logProgressToStderr });
   const { controller, cleanup } = createLinkedAbortController(signal);
   if (inProcess) {
+    activeInProcessJobs.add(job.id);
     activeInProcessAborts.set(job.id, () => controller.abort());
   }
   let execution;
@@ -1012,6 +1191,7 @@ export async function runReview({
     );
   } finally {
     if (inProcess) {
+      activeInProcessJobs.delete(job.id);
       activeInProcessAborts.delete(job.id);
     }
     cleanup();
@@ -1035,6 +1215,7 @@ export async function runTask({
   write = false,
   model = null,
   effort = null,
+  threadMode = null,
   threadId = null,
   resumeLast = false,
   fresh = false,
@@ -1044,6 +1225,7 @@ export async function runTask({
   inProcess = false,
   signal = null,
   sessionId = null,
+  errorSurface = "cli",
   onProgress = null,
   logProgressToStderr = false
 } = {}) {
@@ -1051,12 +1233,27 @@ export async function runTask({
     throw new Error("Choose either --wait or --background.");
   }
 
+  if (threadId !== null && threadId !== undefined && String(threadId).trim() === "") {
+    throw new Error("threadId must be a non-empty string.");
+  }
   const normalizedThreadId = threadId ? String(threadId).trim() : null;
   if (resumeLast && fresh) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
   }
   if (normalizedThreadId && (resumeLast || fresh)) {
     throw new Error("Cannot combine threadId with resumeLast or fresh.");
+  }
+
+  const explicitThreadMode = normalizeThreadMode(threadMode, {
+    rejectBlank: threadMode !== null && threadMode !== undefined
+  });
+  const isResumeRequest = Boolean(resumeLast || normalizedThreadId);
+  if (explicitThreadMode === "ephemeral" && isResumeRequest) {
+    throw new Error(
+      errorSurface === "mcp"
+        ? 'Cannot use threadMode "ephemeral" with resumeLast or threadId. Choose mark-read, unread, or archive to resume a thread.'
+        : "Cannot combine --thread-mode ephemeral with --resume or --thread-id. Choose mark-read, unread, or archive to resume a thread."
+    );
   }
 
   const cwd = resolveExistingCommandCwd(rawCwd);
@@ -1073,9 +1270,22 @@ export async function runTask({
 
   const taskMetadata = buildTaskRunMetadata({
     prompt: trimmedPrompt,
-    resumeLast: Boolean(resumeLast || normalizedThreadId)
+    resumeLast: isResumeRequest
   });
-  const isResumable = resumable !== false && !String(trimmedPrompt).includes(STOP_REVIEW_TASK_MARKER);
+  const isStopGate = String(trimmedPrompt).includes(STOP_REVIEW_TASK_MARKER);
+  const isExplicitNonResumable = resumable === false || isStopGate;
+  let effectiveThreadMode = null;
+  if (isExplicitNonResumable) {
+    effectiveThreadMode = explicitThreadMode === "ephemeral" ? "ephemeral" : null;
+  } else if (explicitThreadMode) {
+    effectiveThreadMode = explicitThreadMode;
+  } else if (isResumeRequest) {
+    const globalMode = getDefaultThreadMode();
+    effectiveThreadMode = globalMode === "ephemeral" ? DEFAULT_THREAD_MODE : globalMode;
+  } else {
+    effectiveThreadMode = getDefaultThreadMode();
+  }
+  const isResumable = !isExplicitNonResumable && effectiveThreadMode !== "ephemeral";
   const job = createCompanionJob({
     prefix: "task",
     kind: "task",
@@ -1085,7 +1295,8 @@ export async function runTask({
     summary: taskMetadata.summary,
     write: isWrite,
     sessionId: effectiveSessionId,
-    resumable: isResumable
+    resumable: isResumable,
+    threadMode: effectiveThreadMode
   });
 
   if (background) {
@@ -1094,6 +1305,7 @@ export async function runTask({
       cwd,
       model: normalizedModel,
       effort: normalizedEffort,
+      threadMode: effectiveThreadMode,
       prompt: trimmedPrompt,
       write: isWrite,
       threadId: normalizedThreadId,
@@ -1107,17 +1319,19 @@ export async function runTask({
   const { logFile, progress } = createTrackedProgress(job, { stderr: logProgressToStderr });
   const { controller, cleanup } = createLinkedAbortController(signal);
   if (inProcess) {
+    activeInProcessJobs.add(job.id);
     activeInProcessAborts.set(job.id, () => controller.abort());
   }
   let execution;
   try {
     execution = await runTrackedJob(
       job,
-      () =>
+      (controls) =>
         executeTaskRun({
           cwd,
           model: normalizedModel,
           effort: normalizedEffort,
+          threadMode: effectiveThreadMode,
           prompt: trimmedPrompt,
           write: isWrite,
           threadId: normalizedThreadId,
@@ -1126,12 +1340,23 @@ export async function runTask({
           sessionId: effectiveSessionId,
           jobId: job.id,
           signal: controller.signal,
-          onProgress: composeProgress(progress, onProgress)
+          onProgress: composeProgress(progress, onProgress),
+          onTurnCompleted: controls?.markTurnCompleted ?? null
         }),
-      { logFile, executionOwner: inProcess ? "in-process" : "worker", signal: controller.signal }
+      {
+        logFile,
+        executionOwner: inProcess ? "in-process" : "worker",
+        signal: controller.signal,
+        onTurnCompleted: () => {
+          if (inProcess) {
+            activeInProcessAborts.delete(job.id);
+          }
+        }
+      }
     );
   } finally {
     if (inProcess) {
+      activeInProcessJobs.delete(job.id);
       activeInProcessAborts.delete(job.id);
     }
     cleanup();
@@ -1143,6 +1368,9 @@ export async function runTask({
     exitStatus: execution.exitStatus,
     threadId: execution.threadId,
     turnId: execution.turnId,
+    threadMode: execution.threadMode ?? effectiveThreadMode ?? null,
+    threadArchived: execution.threadArchived === "unknown" ? "unknown" : Boolean(execution.threadArchived),
+    resumable: isResumable,
     touchedFiles: execution.payload.touchedFiles ?? [],
     payload: execution.payload,
     rendered: execution.rendered
@@ -1161,6 +1389,7 @@ export function getResumeCandidate({ cwd: rawCwd = null, sessionId = null } = {}
   const payload = {
     available: Boolean(candidate),
     sessionId: effectiveSessionId,
+    defaultThreadMode: getDefaultThreadMode(),
     candidate:
       candidate == null
         ? null
@@ -1182,6 +1411,94 @@ export function getResumeCandidate({ cwd: rawCwd = null, sessionId = null } = {}
   return { payload, rendered };
 }
 
+/** Replaces an ephemeral thread ID in diagnostic text with a redacted placeholder. */
+function sanitizeTextForThreadId(text, threadId) {
+  if (typeof text !== "string" || !text || !threadId) {
+    return text;
+  }
+  return text.split(threadId).join("[ephemeral]");
+}
+
+/** Builds a workspace-wide map from threadId to the latest observed archive state. */
+function buildLatestThreadArchivedMap(workspaceRoot) {
+  const archiveByThreadId = new Map();
+  const observedJobs = [...listJobs(workspaceRoot)].sort((left, right) =>
+    String(right.threadArchiveObservedAt ?? right.completedAt ?? right.updatedAt ?? "").localeCompare(
+      String(left.threadArchiveObservedAt ?? left.completedAt ?? left.updatedAt ?? "")
+    )
+  );
+  for (const entry of observedJobs) {
+    if (!entry?.threadId || archiveByThreadId.has(entry.threadId)) {
+      continue;
+    }
+    if (entry.threadArchived === true || entry.threadArchived === false || entry.threadArchived === "unknown") {
+      archiveByThreadId.set(entry.threadId, entry.threadArchived);
+    }
+  }
+  return archiveByThreadId;
+}
+
+/** Applies the workspace-wide latest archive state for a job's thread ID when known. */
+function applyLatestThreadArchived(job, archiveByThreadId) {
+  if (!job || typeof job !== "object") {
+    return job;
+  }
+  const threadId = job.threadId ?? job.result?.threadId ?? null;
+  if (!threadId || !archiveByThreadId.has(threadId)) {
+    return job;
+  }
+  const latestThreadArchived = archiveByThreadId.get(threadId);
+  if (job.threadArchived === latestThreadArchived && (!job.result || job.result.threadArchived === latestThreadArchived)) {
+    return job;
+  }
+  return {
+    ...job,
+    threadArchived: latestThreadArchived,
+    ...(job.result && typeof job.result === "object"
+      ? { result: { ...job.result, threadArchived: latestThreadArchived } }
+      : {})
+  };
+}
+
+/** Redacts ephemeral thread IDs from public status and result job records. */
+function redactPublicJob(job) {
+  if (!job || typeof job !== "object") {
+    return job;
+  }
+  const isEphemeral = job.threadMode === "ephemeral" || job.result?.threadMode === "ephemeral";
+  if (!isEphemeral) {
+    return job;
+  }
+  const rawThreadId = job.threadId || job.result?.threadId || null;
+  const sanitizedProgressPreview =
+    rawThreadId && Array.isArray(job.progressPreview)
+      ? job.progressPreview.map((line) => sanitizeTextForThreadId(String(line), rawThreadId))
+      : job.progressPreview;
+  const sanitizedSummary = rawThreadId ? sanitizeTextForThreadId(job.summary, rawThreadId) : job.summary;
+  const sanitizedErrorMessage = rawThreadId ? sanitizeTextForThreadId(job.errorMessage, rawThreadId) : job.errorMessage;
+  return {
+    ...job,
+    threadId: null,
+    ...(sanitizedSummary !== undefined ? { summary: sanitizedSummary } : {}),
+    ...(sanitizedErrorMessage !== undefined ? { errorMessage: sanitizedErrorMessage } : {}),
+    ...(sanitizedProgressPreview !== undefined ? { progressPreview: sanitizedProgressPreview } : {}),
+    ...(job.result && typeof job.result === "object"
+      ? {
+          result: {
+            ...job.result,
+            threadId: null,
+            ...(rawThreadId && typeof job.result.failureMessage === "string"
+              ? { failureMessage: sanitizeTextForThreadId(job.result.failureMessage, rawThreadId) }
+              : {}),
+            ...(rawThreadId && typeof job.result.errorMessage === "string"
+              ? { errorMessage: sanitizeTextForThreadId(job.result.errorMessage, rawThreadId) }
+              : {})
+          }
+        }
+      : {})
+  };
+}
+
 /** Returns a job summary or polls a single Codex job until completion or timeout. */
 export async function getStatus({
   cwd: rawCwd = null,
@@ -1194,12 +1511,19 @@ export async function getStatus({
   sessionId = null
 } = {}) {
   const cwd = resolveExistingCommandCwd(rawCwd);
-  reconcileStaleJobs(resolveWorkspaceRoot(cwd));
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  reconcileStaleJobs(workspaceRoot);
   const reference = String(jobId ?? "").trim();
   if (reference) {
-    const payload = wait
+    const rawPayload = wait
       ? await waitForSingleJobSnapshot(cwd, reference, { timeoutMs, pollIntervalMs, signal })
       : buildSingleJobSnapshot(cwd, reference);
+    const archiveByThreadId = buildLatestThreadArchivedMap(workspaceRoot);
+    const syncedJob = applyLatestThreadArchived(redactPublicJob(rawPayload.job), archiveByThreadId);
+    const payload = {
+      ...rawPayload,
+      job: syncedJob
+    };
     return {
       payload,
       rendered: renderJobStatusReport(payload.job)
@@ -1210,10 +1534,18 @@ export async function getStatus({
     throw new Error("`status --wait` requires a job id.");
   }
 
-  const payload = buildStatusSnapshot(cwd, {
+  const rawPayload = buildStatusSnapshot(cwd, {
     all: Boolean(all),
     sessionId: resolveSessionId(sessionId)
   });
+  const archiveByThreadId = buildLatestThreadArchivedMap(workspaceRoot);
+  const syncPublicJob = (entry) => applyLatestThreadArchived(redactPublicJob(entry), archiveByThreadId);
+  const payload = {
+    ...rawPayload,
+    running: rawPayload.running.map(syncPublicJob),
+    recent: rawPayload.recent.map(syncPublicJob),
+    latestFinished: syncPublicJob(rawPayload.latestFinished)
+  };
   return {
     payload,
     rendered: renderStatusReport(payload)
@@ -1223,19 +1555,23 @@ export async function getStatus({
 /** Returns the stored output for a finished Codex job. */
 export function getResult({ cwd: rawCwd = null, jobId = "", sessionId = null } = {}) {
   const cwd = resolveExistingCommandCwd(rawCwd);
-  reconcileStaleJobs(resolveWorkspaceRoot(cwd));
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  reconcileStaleJobs(workspaceRoot);
   const reference = String(jobId ?? "").trim();
-  const { workspaceRoot, job } = resolveResultJob(cwd, reference, {
+  const { job } = resolveResultJob(cwd, reference, {
     sessionId: resolveSessionId(sessionId)
   });
   const storedJob = readStoredJob(workspaceRoot, job.id);
+  const archiveByThreadId = buildLatestThreadArchivedMap(workspaceRoot);
+  const syncedJob = applyLatestThreadArchived(redactPublicJob(job), archiveByThreadId);
+  const syncedStoredJob = applyLatestThreadArchived(redactPublicJob(storedJob), archiveByThreadId);
   const payload = {
-    job,
-    storedJob
+    job: syncedJob,
+    storedJob: syncedStoredJob
   };
   return {
     payload,
-    rendered: renderStoredJobResult(job, storedJob)
+    rendered: renderStoredJobResult(syncedJob, syncedStoredJob)
   };
 }
 
@@ -1271,6 +1607,9 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
     sessionId: resolveSessionId(sessionId)
   });
   const existing = readStoredJob(workspaceRoot, job.id) ?? {};
+  if (existing.turnCompletedAt || job.turnCompletedAt) {
+    throw new Error(`Job ${job.id} already finished its turn and is finalizing.`);
+  }
   const threadId = existing.threadId ?? job.threadId ?? null;
   const turnId = existing.turnId ?? job.turnId ?? null;
   const initialMode = existing.executionMode ?? job.executionMode ?? "worker";
@@ -1290,6 +1629,7 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
 
   const cancelRequestedAt = nowIso();
   let preTerminalJob = null;
+  let finalizingJob = null;
   updateState(workspaceRoot, (state) => {
     const index = state.jobs.findIndex((entry) => entry.id === job.id);
     const indexEntry = index === -1 ? null : state.jobs[index];
@@ -1297,6 +1637,10 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
     const finishedCandidate = findTerminalJobCandidate(indexEntry, storedEntry);
     if (finishedCandidate) {
       preTerminalJob = finishedCandidate;
+      return;
+    }
+    if (indexEntry?.turnCompletedAt || storedEntry?.turnCompletedAt) {
+      finalizingJob = indexEntry ?? storedEntry;
       return;
     }
 
@@ -1307,6 +1651,10 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
       writeJobFile(workspaceRoot, job.id, { ...storedEntry, cancelRequestedAt });
     }
   });
+
+  if (finalizingJob) {
+    throw new Error(`Job ${job.id} already finished its turn and is finalizing.`);
+  }
 
   if (preTerminalJob) {
     if (preTerminalJob.status === "cancelled") {
@@ -1337,11 +1685,17 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
     interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
     if (interrupt.attempted) {
       try {
+        const isEphemeralJob = (job.threadMode ?? existing.threadMode) === "ephemeral";
+        const safeInterruptDetail = isEphemeralJob
+          ? sanitizeTextForThreadId(interrupt.detail, threadId)
+          : interrupt.detail;
         appendLogLine(
           job.logFile,
           interrupt.interrupted
-            ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
-            : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
+            ? isEphemeralJob
+              ? "Requested Codex turn interrupt for ephemeral run."
+              : `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
+            : `Codex turn interrupt failed${safeInterruptDetail ? `: ${safeInterruptDetail}` : "."}`
         );
       } catch {
         // Ignore log write failures during cancellation.
@@ -1394,8 +1748,12 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
 
   const latestSnapshot = readStoredJobSafely(workspaceRoot, job.id);
   const snapshotStatus = latestSnapshot?.status ?? job.status;
+  const finalizingBeforeKill = Boolean(latestSnapshot?.turnCompletedAt);
   const finishedBeforeKill =
-    snapshotStatus === "completed" || snapshotStatus === "failed" || snapshotStatus === "cancelled";
+    finalizingBeforeKill ||
+    snapshotStatus === "completed" ||
+    snapshotStatus === "failed" ||
+    snapshotStatus === "cancelled";
 
   const executionMode = latestSnapshot?.executionMode ?? existing.executionMode ?? job.executionMode ?? "worker";
   const targetPid = latestSnapshot?.pid ?? job.pid ?? existing.pid ?? null;
@@ -1426,6 +1784,7 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
 
   const completedAt = nowIso();
   let terminalJob = null;
+  let finalizingAfterInterrupt = null;
   let lateWorkerPid = null;
   let lateWorkerPidStartTime = null;
   updateState(workspaceRoot, (state) => {
@@ -1436,6 +1795,19 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
     const terminalCandidate = findTerminalJobCandidate(indexEntry, storedEntry);
     if (terminalCandidate) {
       terminalJob = terminalCandidate;
+      return;
+    }
+
+    if (indexEntry?.turnCompletedAt || storedEntry?.turnCompletedAt) {
+      finalizingAfterInterrupt = indexEntry ?? storedEntry;
+      if (indexEntry && indexEntry.cancelRequestedAt === cancelRequestedAt) {
+        const { cancelRequestedAt: _cleared, ...restIndex } = indexEntry;
+        state.jobs[index] = { ...restIndex, updatedAt: nowIso() };
+      }
+      if (storedEntry && storedEntry.cancelRequestedAt === cancelRequestedAt) {
+        const { cancelRequestedAt: _cleared, ...restStored } = storedEntry;
+        writeJobFile(workspaceRoot, job.id, restStored);
+      }
       return;
     }
 
@@ -1486,6 +1858,10 @@ export async function cancelJob({ cwd: rawCwd = null, jobId = "", sessionId = nu
     }
     terminalJob = nextJob;
   });
+
+  if (finalizingAfterInterrupt) {
+    throw new Error(`Job ${job.id} already finished its turn and is finalizing.`);
+  }
 
   if (
     Number.isInteger(lateWorkerPid) &&
@@ -1561,11 +1937,12 @@ async function runStoredWorker(rawCwd, jobId, executor, options = {}) {
       workspaceRoot,
       logFile
     },
-    () =>
+    (controls) =>
       executor({
         ...request,
         signal,
-        onProgress: progress
+        onProgress: progress,
+        onTurnCompleted: controls?.markTurnCompleted ?? null
       }),
     { logFile, signal }
   );
