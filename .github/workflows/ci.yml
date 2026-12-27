@@ -18,15 +18,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node-version: [20, 22, 24]
+        os: [ubuntu-latest, windows-latest]
+        node-version: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[20, 22, 24]' || '[24]') }}
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: &checkout actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Set up Node.js
-        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        uses: &setup-node actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -45,3 +45,56 @@ jobs:
 
       - name: Run build
         run: npm run build
+
+  macos:
+    if: github.event_name == 'workflow_dispatch'
+    name: CI (macOS, Node 20, 22, 24)
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        id: checkout
+        uses: *checkout
+
+      - name: Set up Node.js 20
+        id: node20
+        uses: *setup-node
+        with:
+          node-version: 20
+
+      - name: Test and build on Node.js 20
+        timeout-minutes: 10
+        run: &verify-macos |
+          # Isolate dependencies and generated files for each Node.js version.
+          workdir=$(mktemp -d)
+          git archive HEAD | tar -x -C "$workdir"
+          cd "$workdir"
+          npm ci
+          npm run check-version
+          npm install -g @openai/codex
+          npm test
+          npm run build
+
+      - name: Set up Node.js 22
+        if: "!cancelled() && steps.checkout.outcome == 'success'"
+        id: node22
+        uses: *setup-node
+        with:
+          node-version: 22
+
+      - name: Test and build on Node.js 22
+        if: "!cancelled() && steps.node22.outcome == 'success'"
+        timeout-minutes: 10
+        run: *verify-macos
+
+      - name: Set up Node.js 24
+        if: "!cancelled() && steps.checkout.outcome == 'success'"
+        id: node24
+        uses: *setup-node
+        with:
+          node-version: 24
+
+      - name: Test and build on Node.js 24
+        if: "!cancelled() && steps.node24.outcome == 'success'"
+        timeout-minutes: 10
+        run: *verify-macos
