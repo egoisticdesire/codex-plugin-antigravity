@@ -30,6 +30,7 @@ import { readStoredJob, resolveCancelableJob, resolveResultJob } from "../plugin
 import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
 import { listJobs, resolveStateDir, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { resolveWorkspaceRoot } from "../plugins/codex/scripts/lib/workspace.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
@@ -3642,7 +3643,7 @@ test("threadMode hardening: adversarial review stays ephemeral, manual unread co
   process.env.CODEX_PLUGIN_DATA = archPluginData;
   process.env.PATH = `${archBinDir}${sep}${prevArchPath ?? ""}`;
   try {
-    const discovered = await findLatestTaskThread(fs.realpathSync.native(archRepo));
+    const discovered = await findLatestTaskThread(resolveWorkspaceRoot(archRepo));
     assert.equal(discovered?.id, archThreadId);
   } finally {
     if (prevArchPath === undefined) delete process.env.PATH;
