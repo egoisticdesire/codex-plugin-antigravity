@@ -50,13 +50,13 @@ test("all expected Antigravity skills are present with valid frontmatter", () =>
     "codex-adversarial-review",
     "codex-cancel",
     "codex-cli-runtime",
+    "codex-prompting",
     "codex-rescue",
     "codex-result",
     "codex-result-handling",
     "codex-review",
     "codex-setup",
-    "codex-status",
-    "gpt-5-4-prompting"
+    "codex-status"
   ]);
 
   for (const skill of skillDirs) {
@@ -147,11 +147,11 @@ test("codex-rescue subagent and skill route through codex_companion codex_task",
 });
 
 test("parseArgs preserves embedded equals signs in --flag=value options", () => {
-  const parsed = parseArgs(["--prompt=a=b=c", "--model=gpt-5.4=preview", "positional-arg"], {
+  const parsed = parseArgs(["--prompt=a=b=c", "--model=gpt-6.2-sol=preview", "positional-arg"], {
     valueOptions: ["prompt", "model"]
   });
   assert.equal(parsed.options.prompt, "a=b=c");
-  assert.equal(parsed.options.model, "gpt-5.4=preview");
+  assert.equal(parsed.options.model, "gpt-6.2-sol=preview");
   assert.deepEqual(parsed.positionals, ["positional-arg"]);
 });
 

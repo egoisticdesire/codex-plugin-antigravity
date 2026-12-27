@@ -1,14 +1,14 @@
 ---
-name: gpt-5-4-prompting
-description: Internal guidance for composing Codex and GPT-5.4 prompts for coding, review, diagnosis, and research tasks inside the Codex Antigravity plugin
+name: codex-prompting
+description: Internal guidance for composing Codex prompts for coding, review, diagnosis, and research tasks inside the Codex Antigravity plugin
 user-invocable: false
 ---
 
 <!-- Modified from openai/codex-plugin-cc for Google Antigravity. -->
 
-# GPT-5.4 Prompting
+# Codex Prompting
 
-Use this skill when `codex-rescue` needs to ask Codex or another GPT-5.4-based workflow for help.
+Use this skill when `codex-rescue` needs to ask Codex for help.
 
 Prompt Codex like an operator, not a collaborator. Keep prompts compact and block-structured with XML tags. State the task, the output contract, the follow-through defaults, and the small set of extra constraints that matter.
 

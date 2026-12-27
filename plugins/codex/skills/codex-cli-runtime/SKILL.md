@@ -18,7 +18,7 @@ Execution rules:
 - Prefer `codex_task` over hand-rolled `git`, direct Codex CLI strings, or any other shell activity.
 - Do not call `codex_setup`, `codex_review`, `codex_adversarial_review`, or `codex_cancel` from `codex-rescue`. Call `codex_status` and `codex_result` only to finish a blocking `--wait` run under Antigravity's 3-minute per-call timeout.
 - Use `codex_task` for every rescue request, including consultation, audit, diagnosis, planning, research, and explicit fix requests.
-- You may use the `gpt-5-4-prompting` skill to rewrite the user's request into a tighter Codex prompt before calling `codex_task`.
+- You may use the `codex-prompting` skill to rewrite the user's request into a tighter Codex prompt before calling `codex_task`.
 - That prompt drafting is the only host-side work allowed. Do not inspect the repo, solve the task yourself, or add independent analysis outside the forwarded prompt text.
 - Leave `effort` unset unless the user explicitly requests a specific effort.
 - Leave `model` unset by default. Add `model` only when the user explicitly asks for one.

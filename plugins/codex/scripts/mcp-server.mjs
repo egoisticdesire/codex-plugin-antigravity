@@ -179,7 +179,7 @@ const TOOL_DEFINITIONS = [
         },
         model: {
           type: "string",
-          description: "Optional model override (for example gpt-5.4, gpt-5.4-mini, or spark)."
+          description: "Optional model override (for example gpt-6.2-sol or spark)."
         },
         effort: {
           type: "string",

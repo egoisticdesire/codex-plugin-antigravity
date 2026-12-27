@@ -2,7 +2,7 @@
 
 # Codex Prompt Recipes
 
-Use these as starting templates for Codex task prompts or other Codex/GPT-5.4 prompt construction.
+Use these as starting templates for Codex task prompts.
 Copy the smallest recipe that fits the task, then trim anything you do not need.
 In `codex-rescue`, run fix-oriented recipes in write mode by default. For diagnosis, review, consultation, or research, use read-only mode (`write: false`) unless the caller explicitly requests edits.
 
@@ -130,7 +130,7 @@ Prefer primary sources.
 
 ```xml
 <task>
-Diagnose why this existing prompt is underperforming and propose the smallest high-leverage changes to improve it for Codex or GPT-5.4.
+Diagnose why this existing prompt is underperforming and propose the smallest high-leverage changes to improve it for Codex.
 </task>
 
 <structured_output_contract>

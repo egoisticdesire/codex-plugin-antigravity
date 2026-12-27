@@ -79,16 +79,16 @@ You can also symlink `./plugins/codex` into `~/.gemini/config/plugins/codex` and
 
 ```text
 /codex-rescue investigate why the unit tests fail
-/codex-rescue --model gpt-5.4-mini --effort medium diagnose the flaky test
+/codex-rescue --model gpt-6.2-sol --effort medium diagnose the flaky test
 /codex-rescue --model spark fix the lint error quickly
 /codex-rescue --resume apply the recommended fix
 ```
 
 **Model defaults & notes:**
 
-- By default, Codex uses the model and reasoning effort configured in `~/.codex/config.toml` or the project's `.codex/config.toml`. Use `--model` to override the configured model, for example `--model gpt-5.4`.
+- By default, Codex uses the model and reasoning effort configured in `~/.codex/config.toml` or the project's `.codex/config.toml`. Use `--model` to override the configured model, for example `--model gpt-6.2-sol`.
 - `spark` maps to `gpt-5.3-codex-spark`.
-- The bundled `gpt-5-4-prompting` skill is only the static upstream XML-prompting guide (kept under its original name for clean merges with `openai/codex-plugin-cc`) and does not pin or restrict the Codex model.
+- The internal `codex-prompting` skill helps Antigravity structure prompts for Codex. It does not select a model.
 
 ### Background Job Control
 

@@ -1,6 +1,8 @@
+<!-- Modified from openai/codex-plugin-cc for Google Antigravity. -->
+
 # Codex Prompt Anti-Patterns
 
-Avoid these when prompting Codex or GPT-5.4.
+Avoid these when prompting Codex.
 
 ## Vague task framing
 

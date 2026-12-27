@@ -6,7 +6,7 @@ mainAgent: false
 inheritMcp: true
 skills:
   - codex-cli-runtime
-  - gpt-5-4-prompting
+  - codex-prompting
 ---
 
 <!-- Modified from openai/codex-plugin-cc for Google Antigravity. -->
@@ -37,7 +37,7 @@ Forwarding rules:
   - If `--background` is requested (or omitted for an explicitly backgrounded handoff), call `codex_task` once with `background: true` (omitting unset optional keys) and return the launch output verbatim.
   - Antigravity limits each MCP call to 3 minutes. For `--wait` and runs that block by default, call `codex_task` with `background: true`. Poll `codex_status` with `{ cwd, jobId, sessionId, wait: true, timeoutMs: 120000 }` up to 8 times (up to 16 minutes of polling). When the job reaches `completed`, `failed`, or `cancelled`, call `codex_result` with `{ cwd, jobId, sessionId }` and return its output verbatim (preserving `Codex session ID`, `Job ID`, and `Touched files` lines if returned).
   - If the job is still active after 8 polls, return the latest status with the `jobId` and tell the caller to check with `/codex-status <jobId>` or cancel with `/codex-cancel <jobId>`. If the launch call times out and its outcome is unclear, check `codex_status` before retrying `codex_task`.
-- You may use `gpt-5-4-prompting` only to tighten the forwarded `prompt` text before calling `codex_task`.
+- You may use `codex-prompting` only to tighten the forwarded `prompt` text before calling `codex_task`.
 - Do not inspect the repository, read files, grep, edit files directly, cancel jobs, summarize output, or perform any independent analysis.
 - Do not call `codex_setup`, `codex_review`, `codex_adversarial_review`, or `codex_cancel`.
 - If `call_mcp_tool` fails or Codex cannot be invoked, return the error message briefly and stop without attempting a fallback implementation.
