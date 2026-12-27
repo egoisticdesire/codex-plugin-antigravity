@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.1
+
+- Renamed the internal prompting skill to `codex-prompting` and updated model examples to `gpt-6.2-sol`. Codex still uses the configured model by default.
+- Fixed hangs in the session startup and connection timeout tests and isolated review error scenarios so they use separate brokers.
+
 ## 1.3.0
 
 - Added global and per-run task `threadMode` (`mark-read`, `unread`, `archive`, and `ephemeral`) across CLI (`--thread-mode`), MCP (`codex_setup` / `codex_task`), skills, and agent instructions, defaulting to `mark-read` via shared global config (`${PLUGIN_DATA}/state/config.json`).
