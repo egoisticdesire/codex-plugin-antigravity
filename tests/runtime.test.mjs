@@ -28,7 +28,7 @@ import { findLatestTaskThread, interruptAppServerTurn } from "../plugins/codex/s
 import { cancelJob, getResult, isTrackedProcessStillSame, normalizeReasoningEffort, REASONING_EFFORT_LEVELS, reconcileStaleJobs, runTask, VALID_REASONING_EFFORTS } from "../plugins/codex/scripts/lib/companion-service.mjs";
 import { readStoredJob, resolveCancelableJob, resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
-import { listJobs, resolveStateDir, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { listJobs, resolveStateDir, resolveStateFile, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "../plugins/codex/scripts/lib/workspace.mjs";
 
@@ -3669,33 +3669,39 @@ test("threadMode hardening: adversarial review stays ephemeral, manual unread co
   process.env.CODEX_PLUGIN_DATA = latePluginData;
   process.env.PATH = `${lateBinDir}${sep}${prevPath2 ?? ""}`;
   try {
-    let sawFinalizing = false;
-    let taskJobId = null;
+    // Resolve the path once to avoid blocking the event loop with Git on every poll.
+    const stateFile = resolveStateFile(lateRepo);
+    const taskStartupTimeoutMs = 30_000;
+    const finalizationPollMs = 20;
+    const controller = new AbortController();
+    let taskError;
     const taskPromise = runTask({
       cwd: lateRepo,
       prompt: "late cancel test",
-      inProcess: true,
-      onProgress: () => {
-        if (!taskJobId) {
-          taskJobId = listJobs(lateRepo)[0]?.id ?? null;
-        }
-      }
+      signal: controller.signal,
+      inProcess: true
+    }).catch((error) => {
+      taskError = error;
     });
-    await waitFor(() => {
-      const latest = listJobs(lateRepo)[0];
-      if (latest?.turnCompletedAt) {
-        taskJobId = latest.id;
-        sawFinalizing = true;
-        return true;
-      }
-      return false;
-    }, { timeoutMs: 4000, intervalMs: 20 });
-    assert.equal(sawFinalizing, true);
-    await assert.rejects(
-      () => cancelJob({ cwd: lateRepo, jobId: taskJobId }),
-      /already finished its turn and is finalizing/
-    );
+    try {
+      const finalizingJob = await waitFor(() => {
+        if (taskError) throw taskError;
+        if (!fs.existsSync(stateFile)) return null;
+        const [latest] = JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs;
+        return latest?.turnCompletedAt ? latest : null;
+      }, { timeoutMs: taskStartupTimeoutMs, intervalMs: finalizationPollMs });
+      assert.equal(finalizingJob.phase, "finalizing");
+      await assert.rejects(
+        () => cancelJob({ cwd: lateRepo, jobId: finalizingJob.id }),
+        /already finished its turn and is finalizing/
+      );
+    } catch (error) {
+      controller.abort();
+      await taskPromise;
+      throw error;
+    }
     const completed = await taskPromise;
+    if (taskError) throw taskError;
     assert.equal(completed.status, "completed");
     assert.equal(completed.exitStatus, 0);
     const stored = getResult({ cwd: lateRepo, jobId: completed.jobId });
