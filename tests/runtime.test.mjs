@@ -4,7 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
@@ -2263,16 +2263,19 @@ test("session start cleans up dead stale broker state without touching live brok
   assert.notEqual(loadBrokerSession(repo), null);
   assert.notEqual(loadBrokerSession(liveRepo), null);
 
-  const result = run("node", [SESSION_HOOK, "SessionStart"], {
-    cwd: repo,
-    input: JSON.stringify({
+  // Keep the event loop free to handle the hook's connection to the live broker.
+  const stdout = await new Promise((resolve, reject) => {
+    const hook = execFile(process.execPath, [SESSION_HOOK, "SessionStart"], { cwd: repo }, (error, output) => {
+      if (error) reject(error);
+      else resolve(output);
+    });
+    hook.stdin.end(JSON.stringify({
       hookEventName: "SessionStart",
       conversationId: "conv-stale",
       workspacePaths: [repo, liveRepo]
-    })
+    }));
   });
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), {});
+  assert.deepEqual(JSON.parse(stdout), {});
   assert.equal(loadBrokerSession(repo), null);
   assert.equal(loadBrokerSession(liveRepo)?.endpoint, liveEndpoint);
 });
@@ -2916,7 +2919,8 @@ test("CodexAppServerClient.connect fails fast on pre-connect errors and initiali
     const sockDir = createBrokerSessionDir();
     const endpoint = createBrokerEndpoint(sockDir);
     const socketPath = parseBrokerEndpoint(endpoint).path;
-    const silentServer = net.createServer();
+    // Drain the request without replying so the server observes EOF after the client times out.
+    const silentServer = net.createServer((socket) => socket.resume());
     await new Promise((resolve, reject) => {
       silentServer.once("error", reject);
       silentServer.listen(socketPath, resolve);
@@ -2937,16 +2941,22 @@ test("CodexAppServerClient.connect fails fast on pre-connect errors and initiali
   }
 });
 
-test("turn.error failures surface accurately and invalid-json adversarial review exits non-zero", () => {
+function createDirtyReviewRepo() {
   const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "turn-error-failed");
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "app.js"), "console.log('v1');\n");
-  run("git", ["add", "app.js"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
+  const add = run("git", ["add", "app.js"], { cwd: repo });
+  assert.equal(add.status, 0, add.stderr);
+  const commit = run("git", ["commit", "-m", "init"], { cwd: repo });
+  assert.equal(commit.status, 0, commit.stderr);
   fs.writeFileSync(path.join(repo, "app.js"), "console.log('v2');\n");
+  return repo;
+}
 
+test("review reports the provider error when the turn fails", () => {
+  const repo = createDirtyReviewRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "turn-error-failed");
   const env = buildEnv(binDir);
   const failedReview = run(process.execPath, [SCRIPT, "review", "--scope", "working-tree"], {
     cwd: repo,
@@ -2958,7 +2968,10 @@ test("turn.error failures surface accurately and invalid-json adversarial review
   const reviewJob = listJobs(repo).find((job) => job.jobClass === "review");
   assert.equal(reviewJob?.status, "failed");
   assert.match(reviewJob?.errorMessage ?? "", /Provider rate limit exceeded/);
+});
 
+test("adversarial review exits non-zero and shows the raw message for invalid JSON", () => {
+  const repo = createDirtyReviewRepo();
   const badBinDir = makeTempDir();
   installFakeCodex(badBinDir, "invalid-json");
   const invalidAdv = run(process.execPath, [SCRIPT, "adversarial-review", "--scope", "working-tree"], {
